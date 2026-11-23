@@ -170,6 +170,19 @@ def _has_unconditional_self_call(func: ast.FunctionDef) -> bool:
     reported.  The rule is deliberately conservative: because an unbounded
     recursion is a *decisive* finding, a false positive here convicts a
     correct program without ever running it.
+
+    Even so the finding is only *routing* (uncertain), not decisive: a
+    recursive function's termination often depends on the shape of the
+    data it walks.  The classic case is a depth-first search over a tree::
+
+        def dfs(v, p=-1):
+            c = [dfs(child, v) for child in g.get(v, set()) - {p}]
+
+    The recursion is bounded -- the graph is a tree and ``- {p}`` excludes
+    the parent -- but no *syntactic* guard says so, because the bound is
+    in the data.  On real model output such code is common, and convicting
+    it would misjudge correct programs.  The sandbox settles the question
+    by running it.
     """
     def _contains_self_call(node: ast.AST) -> bool:
         for child in ast.walk(node):
@@ -287,7 +300,7 @@ def _names_assigned_anywhere(table: symtable.SymbolTable) -> set[str]:
 
 
 def _guarded_import_lines(tree: ast.AST) -> set[int]:
-    """Line numbers of imports that sit inside a try/except.
+    """Line numbers of imports that are not guaranteed to run.
 
     A model-written solution guards an optional dependency like this::
 
@@ -300,20 +313,44 @@ def _guarded_import_lines(tree: ast.AST) -> set[int]:
     The code runs fine whether or not the module is installed, so the
     missing module is not a defect.  Reporting it as one would misjudge
     correct code, and on real model output it is a common pattern.
+
+    The same holds for an import inside a conditional block::
+
+        if py2:
+            from future_builtins import ascii, filter, hex
+
+    That is a Python-2 compatibility shim: on Python 3 the branch is
+    never taken and the missing module is irrelevant.
+
+    Only an import at module level, outside every branch, is guaranteed to
+    run -- so only such an import can convict the sample.
     """
-    guarded: set[int] = set()
+    conditional: set[int] = set()
 
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Try):
-            continue
-        for handler in node.handlers:
-            # The handler covers the whole try block, so every import in
-            # it is guarded.
-            for child in ast.walk(node):
-                if isinstance(child, (ast.Import, ast.ImportFrom)):
-                    guarded.add(child.lineno)
+    def walk(node: ast.AST) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.If):
+                # Both branches are conditional.
+                for sub in ast.walk(child):
+                    if isinstance(sub, (ast.Import, ast.ImportFrom)):
+                        conditional.add(sub.lineno)
+            elif isinstance(child, ast.Try):
+                # The body is guarded by the handlers; the handlers
+                # themselves and the else/finally blocks always run, so
+                # their imports are not conditional.
+                for statement in child.body:
+                    for sub in ast.walk(statement):
+                        if isinstance(sub, (ast.Import, ast.ImportFrom)):
+                            conditional.add(sub.lineno)
+            elif isinstance(child, (ast.For, ast.While, ast.With)):
+                # The body may run zero times.
+                for sub in ast.walk(child):
+                    if isinstance(sub, (ast.Import, ast.ImportFrom)):
+                        conditional.add(sub.lineno)
+            walk(child)
 
-    return guarded
+    walk(tree)
+    return conditional
 
 
 def _never_called_function_lines(tree: ast.AST) -> set[int]:
@@ -478,7 +515,7 @@ def analyze_code(code: str) -> StaticResult:
             )
         )
 
-    guarded_imports = _guarded_import_lines(tree)
+    conditional_imports = _guarded_import_lines(tree)
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -493,10 +530,11 @@ def analyze_code(code: str) -> StaticResult:
         for root, line in roots:
             if root.startswith("_"):
                 continue
-            if line in guarded_imports:
-                # The import sits inside a try/except, so the code copes
-                # with the module being missing.  Model-written code does
-                # this constantly ("try: import tqdm / except: ..."), and
+            if line in conditional_imports:
+                # The import is not guaranteed to run: it sits in a branch
+                # the program may never take, or in a try block the code
+                # handles itself.  Model-written code does this
+                # constantly ("try: import tqdm / except: ..."), and
                 # convicting it would misjudge correct code.
                 continue
             if not _module_available(root):
@@ -587,10 +625,10 @@ def analyze_code(code: str) -> StaticResult:
             Finding(
                 rule="unbounded_recursion",
                 category="physical_constraint",
-                score=0.90,
-                severity=SEVERITY_DECISIVE,
+                score=0.45,
+                severity=SEVERITY_UNCERTAIN,
                 line=line,
-                message="函数无条件自我递归，无终止条件 (RecursionError)",
+                message="函数无条件自我递归，终止性取决于运行时数据，需沙箱确认",
             )
         )
 

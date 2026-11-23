@@ -16,6 +16,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+# The rows carry code snippets, so a field can be far longer than the
+# default 128 kB limit allows.
+csv.field_size_limit(10_000_000)
+
 
 def main() -> None:
     path = ROOT / "results" / "preexp_rows.csv"

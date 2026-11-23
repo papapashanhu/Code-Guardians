@@ -54,3 +54,80 @@ def test_uncertain_finding_never_convicts() -> None:
     assert any(item.rule == "open_without_with" for item in result.findings)
     assert result.decisive_score < 0.8
     assert result.predicts(0.8) is False
+
+
+# ---------------------------------------------------------------------------
+# Regressions found on real LLM output
+#
+# Each of these is a pattern that model-written code uses constantly.  The
+# static analyser used to convict all of them, which cost the cascade 26
+# false positives on the real-LLM set.
+# ---------------------------------------------------------------------------
+
+
+def test_guarded_import_is_not_a_defect() -> None:
+    """An import the code handles itself is not a missing dependency."""
+    code = "try: import mypc\nexcept: pass\nprint('ok')\n"
+    result = analyze_code(code)
+    assert not any(item.rule == "module_not_found" for item in result.findings)
+    assert result.decisive_score < 0.8
+
+
+def test_conditional_import_is_not_a_defect() -> None:
+    """A Python-2 compatibility shim must not convict a Python-3 program."""
+    code = (
+        "py2 = round(0.5)\n"
+        "if py2:\n"
+        "    from future_builtins import ascii, filter, hex\n"
+        "print('ok')\n"
+    )
+    result = analyze_code(code)
+    assert not any(item.rule == "module_not_found" for item in result.findings)
+    assert result.decisive_score < 0.8
+
+
+def test_undefined_name_in_uncalled_function_is_not_decisive() -> None:
+    """A name read by a function nobody calls cannot raise at runtime."""
+    code = (
+        "def main():\n"
+        "    n = int(input())\n"
+        "    print(n)\n"
+        "\n"
+        "def helper():\n"
+        "    return [int(input()) for i in range(n)]\n"
+        "\n"
+        "main()\n"
+    )
+    result = analyze_code(code)
+    assert not any(item.rule == "undefined_name" for item in result.findings)
+    assert result.decisive_score < 0.8
+
+
+def test_undefined_name_still_decisive_when_function_is_the_subject() -> None:
+    """A module whose only content is one function is left alone.
+
+    That function is what the sandbox will run, so an undefined name
+    inside it really is a defect.
+    """
+    code = "def add(a, b):\n    return a + undeclared_value\n"
+    result = analyze_code(code)
+    assert any(item.rule == "undefined_name" for item in result.findings)
+    assert result.decisive_score >= 0.8
+
+
+def test_bounded_recursion_is_not_decisive() -> None:
+    """A recursive DFS over a tree is bounded by the data, not by syntax.
+
+    The recursion terminates because the graph is a tree and the parent is
+    excluded, but no syntactic guard says so.  Convicting it would
+    misjudge correct code, so the finding stays a routing signal.
+    """
+    code = (
+        "g = {}\n"
+        "def dfs(v, p=-1):\n"
+        "    c = [dfs(child, v) for child in g.get(v, set()) - {p}]\n"
+        "    return c\n"
+    )
+    result = analyze_code(code)
+    assert result.decisive_score < 0.8
+    assert result.predicts(0.8) is False
