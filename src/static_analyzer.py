@@ -255,6 +255,130 @@ def _module_level_defined(table: symtable.SymbolTable) -> set[str]:
     return defined
 
 
+def _names_assigned_anywhere(table: symtable.SymbolTable) -> set[str]:
+    """Every name that is assigned in *some* scope of the module.
+
+    A name that is only read inside a function but assigned in another
+    function is a scope bug that only bites if the reader is called::
+
+        def main():
+            n = int(input())
+
+        def helper():
+            return [int(input()) for i in range(n)]
+
+    ``helper`` is never called, so the program runs perfectly.  A static
+    analyser that convicts it would misjudge correct code, and on real
+    model output such unused helpers are common.  Names assigned anywhere
+    are therefore not reported as undefined; the sandbox still catches
+    the cases where the function *is* called.
+    """
+    assigned: set[str] = set()
+
+    def walk(current: symtable.SymbolTable) -> None:
+        for sym in current.get_symbols():
+            if sym.is_assigned():
+                assigned.add(sym.get_name())
+        for child in current.get_children():
+            walk(child)
+
+    walk(table)
+    return assigned
+
+
+def _guarded_import_lines(tree: ast.AST) -> set[int]:
+    """Line numbers of imports that sit inside a try/except.
+
+    A model-written solution guards an optional dependency like this::
+
+        try:
+            from tqdm import tqdm
+        except:
+            def tqdm(iterable):
+                return iterable
+
+    The code runs fine whether or not the module is installed, so the
+    missing module is not a defect.  Reporting it as one would misjudge
+    correct code, and on real model output it is a common pattern.
+    """
+    guarded: set[int] = set()
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Try):
+            continue
+        for handler in node.handlers:
+            # The handler covers the whole try block, so every import in
+            # it is guarded.
+            for child in ast.walk(node):
+                if isinstance(child, (ast.Import, ast.ImportFrom)):
+                    guarded.add(child.lineno)
+
+    return guarded
+
+
+def _never_called_function_lines(tree: ast.AST) -> set[int]:
+    """Line numbers of statements inside functions that are never called.
+
+    A model-written solution often carries a helper that is never invoked::
+
+        def main():
+            n = int(input())
+            print(n)
+
+        def helper():
+            return [int(input()) for i in range(n)]
+
+    ``helper`` is never called, so the undefined ``n`` inside it can never
+    raise.  Convicting it would misjudge correct code; on real model
+    output such unused helpers are common.
+
+    The check is deliberately narrow.  It only applies when the module
+    clearly does something else -- there is top-level executable code
+    beside the helper.  A module whose *only* content is a single
+    function is left alone: that function is the subject of the task, and
+    the sandbox would run it directly, so an undefined name inside it is
+    a real defect.
+    """
+    # Names of every function defined in the module.
+    defined: dict[str, ast.FunctionDef] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            defined.setdefault(node.name, node)
+
+    if not defined:
+        return set()
+
+    # Is there executable code at module level besides the definitions?
+    has_top_level_code = any(
+        isinstance(node, ast.stmt)
+        and not isinstance(
+            node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Import, ast.ImportFrom)
+        )
+        for node in tree.body
+    )
+    if not has_top_level_code:
+        return set()
+
+    # Any use of the name that is not its own definition counts as a call.
+    used: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name):
+            used.add(node.id)
+        elif isinstance(node, ast.Attribute):
+            used.add(node.attr)
+
+    unreachable: set[int] = set()
+    for name, func in defined.items():
+        if name in used:
+            continue
+        # The function is never mentioned: everything inside it is dead.
+        for child in ast.walk(func):
+            if isinstance(child, ast.stmt):
+                unreachable.add(child.lineno)
+
+    return unreachable
+
+
 def _find_undefined_names(
     tree: ast.AST, source: str, star_names: set[str]
 ) -> list[tuple[str, int]]:
@@ -269,7 +393,11 @@ def _find_undefined_names(
         return []
 
     module_defined = _module_level_defined(table)
+    assigned_anywhere = _names_assigned_anywhere(table)
     known_global = BUILTIN_NAMES | star_names | module_defined
+
+    # Statements inside a function that is never called cannot raise.
+    dead_lines = _never_called_function_lines(tree)
 
     unresolved: set[str] = set()
 
@@ -279,6 +407,11 @@ def _find_undefined_names(
             if not sym.is_global() or sym.is_assigned() or sym.is_imported():
                 continue
             if name in known_global:
+                continue
+            if name in assigned_anywhere:
+                # Bound somewhere in the module, just not at the scope that
+                # reads it.  Only a runtime error if that reader is
+                # actually called, which the sandbox settles.
                 continue
             unresolved.add(name)
         for child in current.get_children():
@@ -293,8 +426,13 @@ def _find_undefined_names(
     lines: dict[str, int] = {}
     for node in ast.walk(tree):
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
-            if node.id in unresolved and node.id not in lines:
-                lines[node.id] = node.lineno
+            if node.id not in unresolved or node.id in lines:
+                continue
+            if node.lineno in dead_lines:
+                # The read sits in a function that is never called, so the
+                # name can never be looked up.
+                continue
+            lines[node.id] = node.lineno
     return sorted((name, line) for name, line in lines.items())
 
 
@@ -340,6 +478,8 @@ def analyze_code(code: str) -> StaticResult:
             )
         )
 
+    guarded_imports = _guarded_import_lines(tree)
+
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             roots = [(alias.name.split(".")[0], node.lineno) for alias in node.names]
@@ -352,6 +492,12 @@ def analyze_code(code: str) -> StaticResult:
             continue
         for root, line in roots:
             if root.startswith("_"):
+                continue
+            if line in guarded_imports:
+                # The import sits inside a try/except, so the code copes
+                # with the module being missing.  Model-written code does
+                # this constantly ("try: import tqdm / except: ..."), and
+                # convicting it would misjudge correct code.
                 continue
             if not _module_available(root):
                 findings.append(
