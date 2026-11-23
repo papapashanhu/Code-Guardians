@@ -13,12 +13,13 @@ import argparse
 import collections
 import json
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from src.codehalu_labels import CANONICAL_TYPES, type_from_exception  # noqa: E402
+from src.codehalu_labels import type_from_exception  # noqa: E402
 from src.data_utils import PROCESSED_DIR, load_jsonl, write_jsonl  # noqa: E402
 from src.sandbox import run_sandbox  # noqa: E402
 from src.schema import Sample  # noqa: E402
@@ -40,7 +41,7 @@ def judge(sample: Sample, timeout_s: float, cases: list):
     for stdin, expected in cases:
         # Some candidates are written against the task's function
         # signature rather than as a plain script; the sandbox decides
-        # which of the two it is and wraps the code accordingly.
+        # which of the two it is and rewrites the code accordingly.
         meta = dict(sample.meta or {})
         meta["wrap_stdio"] = "auto"
         probe = Sample(
@@ -80,6 +81,12 @@ def main() -> None:
     parser.add_argument("--limit", type=int, default=0, help="只处理前 N 条（0 = 全部）")
     parser.add_argument("--max-cases", type=int, default=3, help="每个候选最多跑几个 test case")
     parser.add_argument(
+        "--workers",
+        type=int,
+        default=8,
+        help="并发进程数（每个样本在子进程里跑，所以是 I/O bound）",
+    )
+    parser.add_argument(
         "--cases",
         type=str,
         default="",
@@ -100,19 +107,24 @@ def main() -> None:
         task_cases = {str(k): v for k, v in raw.items()}
         print(f"loaded test cases for {len(task_cases)} tasks")
 
+    def cases_for(sample: Sample) -> list:
+        task_id = str((sample.meta or {}).get("task_id"))
+        cases = task_cases.get(task_id) or (sample.meta or {}).get("all_cases") or []
+        return cases[: args.max_cases] if args.max_cases else cases
+
+    def work(sample: Sample):
+        return judge(sample, timeout_s=args.timeout, cases=cases_for(sample))
+
+    print(f"judging with {args.workers} workers ...")
+    with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
+        verdicts = list(pool.map(work, samples))
+
     stats: collections.Counter = collections.Counter()
     by_category: collections.Counter = collections.Counter()
     by_task_type: collections.Counter = collections.Counter()
     kept: list[Sample] = []
 
-    for index, sample in enumerate(samples):
-        meta = sample.meta or {}
-        task_id = str(meta.get("task_id"))
-        cases = task_cases.get(task_id) or meta.get("all_cases") or []
-        if args.max_cases:
-            cases = cases[: args.max_cases]
-
-        verdict, category, reason = judge(sample, timeout_s=args.timeout, cases=cases)
+    for sample, (verdict, category, reason) in zip(samples, verdicts):
         stats[verdict] += 1
 
         if verdict == "hallucination":
@@ -130,10 +142,14 @@ def main() -> None:
             continue  # no verdict -> drop the sample
 
         sample.label_source = "execution"
+        # The experiment runner re-runs these samples through the sandbox.
+        # Remember how the candidate has to be executed, otherwise the
+        # dynamic stage would measure it differently than the labeler did.
+        meta = dict(sample.meta or {})
+        meta["wrap_stdio"] = "auto"
+        meta["all_cases"] = cases_for(sample)
+        sample.meta = meta
         kept.append(sample)
-
-        if (index + 1) % 500 == 0:
-            print(f"  ... {index + 1}/{len(samples)} judged")
 
     print("\n--- verdicts ---")
     for key, count in stats.most_common():
@@ -146,6 +162,10 @@ def main() -> None:
     print("\n--- task-level category of the hallucinations ---")
     for key, count in by_task_type.most_common():
         print(f"  {key:34s} {count}")
+
+    total = stats["correct"] + stats["hallucination"]
+    if total:
+        print(f"\nhallucination rate: {100 * stats['hallucination'] / total:.1f}%")
 
     out = Path(args.output)
     write_jsonl(out, kept)

@@ -336,18 +336,79 @@ rule hit counts:
 | `scripts/check_golden.py` | 10 条 golden 样本的行为是否与标签一致 | **10/10 ✅** |
 | `scripts/check_timeout_diagnosis.py` | 慢但正确 vs 死循环的区分 | **2/2 ✅** |
 | `scripts/label_dataset.py --audit` | 标签是否与执行结果一致 | 剩 1 类官方 taxonomy 限制 |
+| `scripts/check_stdio_rewrite.py` | stdio 重写能否让候选解跑起来 | 见 5.6 |
 
 > ⚠️ golden 样本之前有 8 条是 `not_executable`（缺 `fn_name`/`call_args`），
 > 根本跑不起来，等于只有静态阶段在测。已修好，见 P0-4。
+
+### 5.6 🔄 真实 LLM 样本（P2-3，进行中）
+
+**为什么必须做这一步**：前面所有数字都来自**注入的缺陷**，而注入的缺陷
+**恰好是我们选的静态可判定形态**（`NameError`、`ModuleNotFoundError`、
+`IndexError`、`OverflowError`）。这让静态阶段的表现好得离谱。
+真实 LLM 的幻觉要隐蔽得多，静态增益会大幅缩水——审稿人一定会问这个问题。
+
+**好消息：benchmark 里已经有真实 LLM 数据了。**
+每个 task 的 `solutions` 数组里，`solutions[0]` 是参考解，**其余全是真实的 LLM 生成结果**。
+完整 benchmark = 8883 行 / 670 task，其中 448 个 task 有模型输出。
+
+**数据管线**：
+
+```powershell
+# 1) 抽取候选解（test case 按 task 存一份，不在每个样本里重复）
+python scripts\prepare_realllm_dataset.py --max-candidates 12
+#   -> data/processed/realllm_candidates.jsonl        (4459 条, 59 MB)
+#   -> data/processed/realllm_candidates_cases.json    (448 个 task 的 test case)
+
+# 2) 按官方机制打标（跑 test case，异常 -> 类别）
+python scripts\label_realllm.py --input ... --cases ... --output ...
+```
+
+> ⚠️ **踩过的坑：文件大小**。最初把全部 test case 存进每个样本的 `meta`，
+> 结果文件变成 **2.29 GB**。改成"按 task 存一份"后降到 59 MB + 179 MB。
+
+**stdio 重写（关键）**：
+
+模型写的 stdio 解**经常不是合法脚本**——在循环里写顶层 `return`。
+Python 报 `'return' outside function`，但这在函数里是合法的。
+官方 harness 的做法是**把候选解缩进包进 `def code():` 再调用**
+（见 `third_party/CodeHalu/testing_utils.py`）。
+我们在 `src/codehalu_stdio.py` 里复刻了这个变换。
+
+| 指标 | 没有重写 | 有重写 |
+|---|---|---|
+| 候选解里需要重写的比例 | — | **29.6%** (1322/4459) |
+| 重写后能 parse 的候选解 | — | **4442/4459 (99.6%)** |
+| 异常被官方 taxonomy 覆盖的比例 | 14.3% | **83.3%** |
+
+> ⚠️ 判断"要不要重写"时，**不能只看模块的直接子节点**：
+> 顶层 `for` 循环里的 `return` 在 AST 里不是顶层 `ast.Return`，
+> 必须递归查找（但不能钻进嵌套函数）。
+> ⚠️ 重写用的是 **tab** 缩进（和官方一致），用 4 空格会破坏嵌套 `def` 的对齐。
+
+**初步结果**（前 120 条）：正确 103 / 幻觉 17，**幻觉率 14.2%**。
+真实 LLM 的幻觉率明显低于注入数据集的 50%+——这也说明注入数据集偏难。
+
+分类分布（前 120 条的 17 个幻觉）：
+
+| 类别 | 数量 |
+|---|---|
+| `logic_deviation` | 11 |
+| `external_source` | 5 |
+| 无分类（`SyntaxError`） | 1 |
+
+> `SyntaxError` 不在官方异常表里，所以没有类别——这是**正确行为**，
+> 不是 bug。官方 taxonomy 只覆盖 7 类异常，语法错误不在其中。
 
 ---
 
 ## 6. 还没解决的问题（下次从这里开始）
 
 > ✅ **本次会话已解决**：P0-1（call 注入是死代码）、P0-2（超时判定）、
-> P0-3（注入必须真的改变输出）、P1-3（级联接上 decisive/uncertain 语义）、
-> 以及新发现的 P0-4（golden 样本跑不起来）、P0-5（标签体系不对齐官方）、
-> P1-4（缺按类型分解）、P2-2（新增规则必须做 FP 体检）。
+> P0-3（注入必须真的改变输出）、P0-4（golden 样本跑不起来）、P0-5（标签体系不对齐官方）、
+> P1-2（预算切分空操作）、P1-3（级联接上 decisive/uncertain 语义）、P1-4（按类型分解）、
+> P2-2（新增规则必须做 FP 体检）、P2-4（临时脚本清理）、P2-5（git 基线）。
+> 🔄 **进行中**：P2-3（真实 LLM 样本）—— 抽取和打标已跑通，见 5.6。
 > 下面标注 ✅ 的是已修的，**未标注的才是还要做的**。
 
 ### ✅ P0-1：call 模式注入的缺陷完全测不出来（已修）
