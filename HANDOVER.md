@@ -400,6 +400,63 @@ Python 报 `'return' outside function`，但这在函数里是合法的。
 > `SyntaxError` 不在官方异常表里，所以没有类别——这是**正确行为**，
 > 不是 bug。官方 taxonomy 只覆盖 7 类异常，语法错误不在其中。
 
+### 5.7 ✅ 真实 LLM 数据集（全部打标完成）
+
+```
+candidates: 4459
+verdicts:
+  correct          3761
+  hallucination     671
+  undetermined       27
+hallucination rate: 15.1%
+
+--- hallucination categories ---
+  logic_deviation        516
+  uncategorised           61   <- SyntaxError，官方 taxonomy 不覆盖
+  identification          46
+  external_source         30
+  data_compliance         16
+  physical_constraint      1
+  calculate_boundary       1
+
+--- task-level category of the hallucinations ---
+  task:identification        352
+  task:data_compliance       111
+  task:structural_access      92
+  task:logic_deviation        52
+  task:external_source        23
+  task:logic_breakdown        20
+  task:physical_constraint     14
+  task:calculate_boundary      7
+```
+
+**关键对比**：
+
+| 数据集 | 样本数 | 幻觉率 |
+|---|---|---|
+| 注入缺陷 | 140 | ~51% |
+| **真实 LLM** | **4432** | **15.1%** |
+
+**这直接影响论文叙事**：注入数据集偏难（正负各半，是人造的平衡集），
+真实数据里幻觉只占 15%——**这是一个真实的类别不平衡问题**，
+所以 precision 会比之前更关键。
+
+**另一个重要发现**：`logic_deviation` 占了 671 个幻觉里的 **516 个（77%）**。
+在注入数据集里，8 类是均匀分布的；真实数据里**逻辑错误占绝对主导**。
+这正好强化了论文的论点——**逻辑错误静态查不出来，必须执行**。
+
+⚠️ **注意**：只有 27 条 `undetermined`（超时等无法判定的），
+说明 stdio 重写 + 3 个 test case 的判定方式足够可靠。
+
+### 5.8 🔄 三种策略在真实 LLM 数据上的表现（P1-1 前置）
+
+正在跑：4432 条 × 3 种策略。这组数字才是论文的**主结果**，
+注入数据集的结果只能作为对照。
+
+> ⚠️ 修了一个 bug：`--dataset` 之前必须同时加 `--injected` 才会生效，
+> 否则只跑 golden 的 10 条。已修（`load_samples` 现在把 `injected_path`
+> 本身当作"要加载"的信号）。
+
 ---
 
 ## 6. 还没解决的问题（下次从这里开始）

@@ -17,9 +17,12 @@ def load_samples(use_injected: bool, injected_path: str | None = None) -> list[S
     removed.  Using the unverified file inflates the false-positive count,
     because those broken references make even the static stage look worse
     than it is.
+
+    Passing ``injected_path`` implies ``use_injected``: naming a dataset
+    explicitly is a clear enough signal that the caller wants it loaded.
     """
     samples = load_jsonl(GOLDEN_PATH)
-    if use_injected:
+    if use_injected or injected_path:
         candidates = []
         if injected_path:
             candidates.append(Path(injected_path))
