@@ -1,0 +1,667 @@
+# Code Guardian — 交接文档
+
+> 最后更新：2026-10-26 晚
+> 用途：下次继续工作时，先读这份文档，再读代码。
+> 项目根目录：`e:\vscode_py\nlp`
+
+---
+
+## 0. 一句话说明项目
+
+我们要做一个**自动检查 AI 生成代码有没有写错的工具**，并且要搞清楚一个问题：
+
+> 检查代码错误时，**"光看代码"（静态分析）** 和 **"真的把代码跑一遍"（动态执行）**，
+> 这两种办法各花多少时间、查出多少错，最优的配比是什么？
+
+这个"最优配比"就是论文的核心贡献。
+
+---
+
+## 1. 三种检测策略（论文要对比的对象）
+
+| 策略 | 做法 | 优点 | 缺点 |
+|---|---|---|---|
+| **纯静态** (static) | 只用 AST 分析代码结构，不执行 | 极快（毫秒级） | 查不出逻辑错误（`+` 写成 `-`） |
+| **纯动态** (dynamic) | 把代码放进沙箱跑，拿输出和标准答案比 | 能查出逻辑错误 | 慢（每个样本要开一个 Python 进程，约 30ms+） |
+| **级联** (cascade) | 先静态，静态说不清才交给动态 | 试图在两者之间取最优 | 参数需要调，是研究对象本身 |
+
+**级联规则（当前版本）**：
+- 静态判定"确定错了" → 直接判幻觉，不跑沙箱（省时间）
+- 静态判定"有点可疑但不一定错" → 必须跑沙箱确认
+- 静态完全没意见 → 跑沙箱
+
+---
+
+## 2. 关键术语
+
+| 术语 | 含义 |
+|---|---|
+| **CodeHalu** | 第三方 benchmark（`third_party/CodeHalu`），提供 8 类幻觉的**任务**和**正确解**。**任务级 `halu_type` 是 JSON 自带的**，但**样本级标签要靠执行推导**（见 `src/codehalu_labels.py`）。论文 [arXiv:2405.00253](https://arxiv.org/abs/2405.00253) |
+| **幻觉类型** | CodeHalu 定义的 8 类：identification（标识符幻觉）、external_source（外部源幻觉）、structural_access（结构访问）、physical_constraint（物理约束）、calculate_boundary（计算边界）、data_compliance（数据合规）、logic_deviation（逻辑偏移）、logic_breakdown（逻辑崩溃） |
+| **decisive（判决性信号）** | 静态分析里**证明代码错**的信号：语法错误、名字不存在、除以 0、导入的模块压根没装。**单独就能定罪** |
+| **uncertain（路由性信号）** | 静态分析里**只是可疑**的信号：第三方库导入、`open()` 没用 `with`、`while True` 没 `break`。**只能用来决定要不要花时间跑沙箱，不能直接定罪** |
+| **sandbox_rate** | 有多少比例的样本真的跑了沙箱。这是真正的"预算" |
+| **inconclusive（无法判定）** | 沙箱超时等情况。**不能直接算成"有幻觉"**，要单独统计 |
+
+---
+
+## 3. 现在的数据长什么样
+
+### 3.1 数据来源
+CodeHalu 的 JSON 里，每个 task 有：
+- `task_id`、`test_case_id`
+- `input` / `output`：测试用例（**一个 task 可能有几十个 test case**）
+- `fn_name`：**有值 = call 模式**（要调用某个函数并比对返回值）；**为空 = stdio 模式**（喂 stdin 比对 stdout）
+- `solutions`：候选解列表，`solutions[0]` 通常是正确解
+- `starter_code`：题面里的函数签名（**只用于了解函数名和参数，不含 `from typing import List`，所以 `List[int]` 注解会 NameError**）
+- **`halu_type`：任务级幻觉类别**（如 `"Logic Deviation"`、`"Identification Hallucination"`）——这是数据集**自带**的标签
+
+### 3.2 标签是怎么来的（⚠️ 本次会话重点修订）
+
+**先说清楚 CodeHalu 里两个"标签"不是一回事：**
+
+| 标签 | 粒度 | 含义 | 位置 |
+|---|---|---|---|
+| `halu_type` | **任务级** | "这道题被设计成诱发 Logic Deviation 类幻觉" | JSON 每行自带 |
+| 样本级标签 | **样本级** | "这段代码是不是幻觉，属于哪一类" | **不在 JSON 里**，要靠执行推导 |
+
+JSON 里的 `solutions` 是**参考解（正确的）**，**不含任何幻觉样本**。
+官方 `eval.py` 的样本级标签是**跑出来**的——把代码执行一遍，看它抛了什么异常：
+
+```python
+# third_party/CodeHalu/eval.py
+programming_halus = {
+    "Data_Compliance_Hallucination":   {"TypeError", "ValueError", "ZeroDivisionError"},
+    "Structural_Access_Hallucination": {"IndexError", "KeyError"},
+    "Identification_Hallucination":    {"NameError", "AttributeError", "UnboundLocalError"},
+    "External_Source_Hallucination":   {"ImportError", "ModuleNotFoundError"},
+    "Physical_Constraint_Hallucination":{"RecursionError", "MemoryError"},
+    "Calculate_Boundary_Hallucination":{"OverflowError", "StopIteration"},
+    "Logic_Deviation":                 {"Logic_Deviation"},
+    "Logic_Breakdown":                 {"Logic_Breakdown"},
+}
+```
+
+**本次会话做的三件事**（把"自己造幻觉代码"改成"用数据集/官方标准的标签"）：
+
+1. **任务级标签改用 JSON 自带的 `halu_type`**
+   原来 `prepare_data.py` 是按**文件名**硬编码推断类型（`FILE_TO_TYPE` 字典），现在直接读每行的 `halu_type` 字段，经 `src/codehalu_labels.py::canonical_type()` 归一化成 snake_case。
+
+2. **样本级标签改用官方的异常映射**
+   新增 `src/codehalu_labels.py`，把官方 `programming_halus` 表**逐字移植**过来（异常名、类别一一对应）。
+   `scripts/label_dataset.py` 按这套机制给任意代码打标：
+   ```powershell
+   python scripts\label_dataset.py --input <jsonl> --audit     # 校验标签是否与执行结果一致
+   python scripts\label_dataset.py --input <jsonl> --relabel   # 用执行结果改写标签
+   ```
+   **这意味着真实 LLM 生成的代码可以直接用官方分类体系打标，不需要注入。**
+
+3. **注入方式被降级为"辅助手段"，且必须通过审计**
+   注入的缺陷现在必须抛出**该类别对应的官方异常**，否则标签就是错的。
+   注入表（已按官方异常签名重写）：
+
+   | 类别 | 注入的缺陷 | 抛出的异常 | 官方签名？ |
+   |---|---|---|---|
+   | identification | `print(undeclared_value)` | `NameError` | ✅ |
+   | external_source | `import definitely_not_a_real_module_xyz` | `ModuleNotFoundError` | ✅ |
+   | structural_access | `print([][0])` | `IndexError` | ✅ |
+   | physical_constraint | 无界递归 `_halu_recursion()` | `RecursionError` | ✅ |
+   | calculate_boundary | `math.exp(100000)` | `OverflowError` | ✅ |
+   | data_compliance | `print(1 + 'x')` | `TypeError` | ✅ |
+   | logic_deviation / logic_breakdown | 翻转比较运算符 | （输出错误） | ✅ 官方用 `Logic_Deviation` 标记 |
+
+   ⚠️ **注意 `calculate_boundary` 用的是 `OverflowError` 不是 `ZeroDivisionError`**——官方表里 `ZeroDivisionError` 属于 `data_compliance`。这是审计工具抓出来的。
+
+4. **每个样本记录标签来源**（`label_source` 字段）
+   - `benchmark_reference` — 正确样本，来源是 benchmark 参考解
+   - `injected` — 负样本，来源是注入缺陷
+   - `execution` — 标签由执行结果推导（官方机制）
+
+5. **审计结果：只剩 1 类不匹配，且是官方分类体系本身的限制**
+   ```
+   logic_breakdown->logic_deviation   8
+   ```
+   官方对"跑通了但答案错"只有 `Logic_Deviation` 一个合成标记，`logic_breakdown` **无法通过异常区分**。这不是 bug，是 taxonomy 的固有限制，写论文 limitation 时必须说明。
+
+**逻辑类注入的额外校验（修 P0-3）**：翻转比较运算符后必须**验证输出确实变了**。
+实现方式是枚举所有比较点逐个翻转，用沙箱跑一遍，只接受 `status == "wrong_output"` 的那个。
+- 避免"翻转了但在永远不走的分支里"→ 样本和正确答案无法区分
+- 避免"翻转后走进了另一条抛异常的路"→ 样本被**重新归类**（实测抓到 3 条 `logic_breakdown->data_compliance`）
+
+### 3.3 数据流水线（现在的状态）
+
+```powershell
+# 1) 从 CodeHalu 生成带标签的样本
+python scripts\prepare_data.py --per-type 8
+#   -> data/processed/preexp_injected.jsonl  (180 条: call 40 / stdio 140)
+
+# 2) 校验标签可靠性 —— 关键步骤
+python scripts\verify_dataset.py
+#   -> data/processed/preexp_verified.jsonl  (130 条: call 18 / stdio 112)
+
+# 3) 审计标签是否与执行结果一致（新增）
+python scripts\label_dataset.py --input data\processed\preexp_verified.jsonl --audit
+```
+
+**为什么需要第 2 步**：CodeHalu 的 `solutions[0]` **不保证是正确解**。实测 90 个 task 里有 25 个参考解本身跑不过自己的测试用例——它们多是 Python 2 时代的代码（比如 `from fractions import gcd`，Python 3.9 起已移除），或者用了 `List` / `ListNode` 这类 harness 不提供的名字。
+
+如果不校验就直接当"正确答案"，**所有 precision / recall 数字都是错的**。校验逻辑是：参考解必须**通过该 task 的全部 test case**，否则整个 task 被丢弃。
+
+⚠️ **本次修了一个隐蔽的 bug**：原来只丢弃坏掉 task 的**正确样本**，**保留了它的注入负样本**。这是错的——负样本叠在本来就坏的参考解上，会"因为参考解自己的 bug 而错"，而不是"因为注入的缺陷而错"，直接污染分类检出率。现在**整个 task 一起丢**（正负样本都丢）。
+
+⚠️ **`runner.py` 之前读的是 `preexp_injected.jsonl`（未校验版）**，导致 precision 虚高/虚低。现在优先读 `preexp_verified.jsonl`。
+
+---
+
+## 4. 本次改了什么（按时间顺序）
+
+### ✅ 4.1 静态分析器重写（`src/static_analyzer.py`）
+
+**原来的问题**：
+1. 手写 visitor 做作用域分析 → 大量误报。实测 **496 个正确参考解里有 171 个（34.5%）**会被静态判死
+   - `r=[x*2 for x in range(3)]` → 误报 `x` 未定义
+   - `from os import *` → 误报 `getcwd` 未定义
+   - `match [1,2]: case [a,b]:` → 误报 `a`,`b` 未定义
+2. `FAKE_MODULE_HINTS = {"numpy","pandas","torch",...}` 逻辑写反了：它把**真实存在的第三方库**排除在检查外，反而放过了随便编的模块名。而且 numpy/pandas 明明存在，不该叫 "FAKE"
+3. 分数聚合用 `max()`：任意一个无关信号就能把总分拉满
+
+**怎么解决的**：
+1. **改用 Python 自带的 `symtable` 模块**做名字解析。编译器本身就知道推导式变量、`match` 捕获、`global`/`nonlocal`、嵌套闭包——手写 visitor 很难做对，用编译器就免费拿到正确答案
+2. **模块可用性用 `importlib.util.find_spec()` 实际探测**，不再用硬编码名单
+3. **引入 decisive / uncertain 二分**，两类信号分开打分
+4. **不确定信号用 noisy-OR 聚合**（`1 - Π(1-sᵢ)`）而不是 `max`
+5. 新增一批规则：空列表取下标、除以 0、可变默认参数、裸 except
+
+**效果**：
+
+| 指标 | 改之前 | 改之后 |
+|---|---|---|
+| 496 个正确参考解被静态误判 | 171 (34.5%) | **17 (3.4%)** |
+
+### ✅ 4.2 沙箱重写（`src/sandbox.py`）
+
+**原来的问题**：
+1. **call 模式根本没有 oracle**：只检查"有没有抛异常"，从不比对函数返回值。逻辑错误在 call 模式下 100% 漏检
+2. **超时直接算"有幻觉"**——但超时可能只是环境慢，不是代码错
+3. 每个样本串行 spawn 一个进程，30ms 启动开销 × N
+4. 没有内存/CPU 限制
+
+**怎么解决的**：
+1. **call 模式加了真正的 oracle**：脚本执行 `getattr(instance, fn_name)(*args)`，结果用 JSON 序列化后回传比对
+2. **超时改为 inconclusive**，不计入"有幻觉"
+3. **并发执行**（`ThreadPoolExecutor`，8 workers）——进程独立，并发只是把启动开销重叠起来
+4. 新增 `src/compare.py`：浮点容差比较（`math.isclose`，rel_tol=1e-6）
+
+**过程中发现并修掉的 3 个 harness bug**：
+- `Solution` 对象不能用 `[]` 取方法 → 改用 `getattr`
+- `exec` 的 annotations 找不到 `List` → harness 预导入 `typing` 等标准库
+- `exec(code, ns, globals())` globals/locals 分离，模块级赋值对函数不可见 → 改成同一个 namespace
+
+### ✅ 4.3 输出比较（`src/compare.py`，新增）
+
+对齐 CodeHalu 的 `testing_utils` 语义，但**补上了浮点容差**。CodeHalu 只在多次精确比较都失败后才 fallback 到 `np.allclose`，所以两个差最后几位小数的解在那里算对，在这里算错。实测**24 个正确注入样本里有 5 个被误判为幻觉**。
+
+### ✅ 4.4 数据管线（`scripts/prepare_data.py`）
+
+- **删掉了 `if row.get("fn_name"): continue`** —— 原来把**所有** call 任务丢掉了，导致注入集 100% 是 stdio，call 路径**一次都没被测过**
+- 保留每个 task 的**多个 test case**（上限 3 个）
+- call 任务的 `input` / `output` 需要解析：benchmark 存的是 `[[-2, 3, 4], 1]` / `['"23"']` 这种**字符串里嵌引号**的格式
+- call 模式注入改为注入到**函数体内部**
+
+### ✅ 4.5 新增脚本
+
+| 文件 | 作用 |
+|---|---|
+| `scripts/measure_static_fp.py` | 测量静态分析器在真实参考解上的误判率（FP 体检） |
+| `scripts/verify_dataset.py` | 校验样本标签可靠性，丢弃参考解本身就不通过的任务 |
+| `src/compare.py` | 浮点容差输出比较 |
+
+### ✅ 4.6 环境
+
+装了 `numpy` `scipy`（CodeHalu 自己的 harness `import numpy`，而且部分参考解依赖它们）。装完之后 `module_not_found` 误报从 9 降到 2。
+
+---
+
+## 5. 预实验结果
+
+### 5.1 静态分析器误判率（`scripts/measure_static_fp.py`）
+
+```
+unique reference solutions : 496
+statically convicted (FP)   : 18 (3.6%)
+
+rule hit counts:
+  undefined_name              12 (2.4%)
+  open_without_with            9 (1.8%)
+  third_party_import           7 (1.4%)
+  syntax_error                 6 (1.2%)
+  bare_except                  5 (1.0%)
+  module_not_found             2 (0.4%)
+  mutable_default              2 (0.4%)
+  unbounded_recursion          1 (0.2%)
+```
+
+剩下的 18 个里，大部分**其实是真阳性**——比如 `List[int]` 注解在 harness 里确实会 NameError。
+
+**新增规则时踩的坑**：先加了一版"函数无条件自递归"规则，FP 从 3.4% 涨到 **5.8%**（13 个误判）——
+因为 `gcd(a,b)`、`dfs(a,ab)`、`get(u)` 这些**有 base case 的正常递归**全被误判。
+修法：把 `if`/`return`/`raise`（base case）和 `for`/`while`/`try`（循环兜底）都当成"守卫"，
+只有自调用**直接躺在函数体里、前面没有任何守卫**时才报。FP 立刻回到 3.6%（只剩 1 个误判）。
+
+> 教训：**新增 decisive 规则必须立刻跑 FP 体检**，因为 decisive 规则会跳过沙箱直接定罪，
+> 一个误判就是 100% 的错判。
+
+### 5.2 沙箱在已校验数据集上的表现
+
+`data/processed/preexp_verified.jsonl`（130 条）：
+
+| 状态 | 数量 | 说明 |
+|---|---|---|
+| `ok` | 66 | 正确样本全部通过 ✅ |
+| `exception` | 48 | 注入缺陷被异常抓到 ✅ |
+| `wrong_output` | 16 | 逻辑类缺陷被输出比对抓到 ✅ |
+| `timeout`（环境过慢） | **0** | ✅ 超时诊断修好后没有 inconclusive 了 |
+| `hang`（代码卡死） | 计入 exception | ✅ 死循环不再被当成"无法判定" |
+
+**关键改进（P0-2 已解决）**：超时现在分两种——
+- **代码卡死** → `status="hang"`，**算检出**（`physical_constraint` 的官方签名就是 `RecursionError`）
+- **环境过慢** → `status="timeout"`，算 inconclusive
+
+区分方法：**把预算放大 4 倍（至少 10 秒）再跑一次**。
+- 能跑完 → 之前是环境慢 → inconclusive
+- 还是超时 + 栈停在用户代码里 → 代码卡死 → 算检出
+
+> ⚠️ 只看一次栈回溯是**不够**的：慢程序也在用户代码里自旋，"栈指向用户代码"会把
+> 每个慢但正确的程序都误判成缺陷。实测踩过这个坑。
+> 回归测试见 `scripts/check_timeout_diagnosis.py`。
+
+### 5.3 三种策略实测对比（140 条）
+
+| 策略 | Precision | Recall | F1 | Accuracy | 平均耗时 | 沙箱调用率 | inconclusive |
+|---|---|---|---|---|---|---|---|
+| 静态（`score>=0.8`） | 0.925 | 0.514 | 0.661 | 0.729 | **0.87 ms** | 0% | 0 |
+| 动态（timeout=1s） | **1.000** | 0.986 | **0.993** | 0.993 | 71.0 ms | 100% | 0 |
+| 级联（decisive/uncertain） | 0.960 | **1.000** | 0.980 | 0.979 | 130.5 ms | **71.4%** | 0 |
+
+> 耗时在多次运行间有波动（级联 mean 130 ms ↔ 71 ms，主要来自超时诊断的二次执行）。
+> 以 **p50/p95** 为准更稳：级联 p50 ≈ 65 ms、p95 ≈ 79 ms。
+
+**和上一版对比（同样 3 个策略，但数据集和标签都修过了）**：
+
+| 指标 | 旧版 | 新版 | 说明 |
+|---|---|---|---|
+| 动态 Recall | 0.766 | **0.986** | 超时诊断 + call oracle 修好 |
+| 动态 inconclusive | 20 | **0** | 死循环不再被当成无法判定 |
+| 级联 Recall | 未测出 | **1.000** | 接上 decisive/uncertain 语义 |
+| 静态 Recall | 0.564 | 0.514 | 样本集变小（140 vs 392） |
+
+### 5.4 按幻觉类型分解（级联策略）
+
+| 类别 | TP | FP | FN | Recall | Precision |
+|---|---|---|---|---|---|
+| identification | 16 | 0 | 0 | 1.000 | 1.000 |
+| external_source | 7 | 0 | 0 | 1.000 | 1.000 |
+| structural_access | 7 | 0 | 0 | 1.000 | 1.000 |
+| calculate_boundary | 7 | 0 | 0 | 1.000 | 1.000 |
+| data_compliance | 7 | 0 | 0 | 1.000 | 1.000 |
+| physical_constraint | 10 | 0 | 0 | 1.000 | 1.000 |
+| logic_deviation | 10 | 0 | 0 | 1.000 | 1.000 |
+| logic_breakdown | 8 | 0 | 0 | 1.000 | 1.000 |
+| correct | 0 | **3** | 0 | — | — |
+
+**静态策略的分解（看级联的增益从哪来）**：
+
+| 类别 | 静态 Recall | 级联 Recall | 增益来源 |
+|---|---|---|---|
+| identification | 1.000 | 1.000 | 静态直接定罪 |
+| external_source | 1.000 | 1.000 | 静态直接定罪 |
+| structural_access | 1.000 | 1.000 | 静态直接定罪 |
+| calculate_boundary | 1.000 | 1.000 | 静态直接定罪（新增 overflow 规则） |
+| **data_compliance** | **0.000** | 1.000 | ⚠️ 静态漏了 7 条 |
+| **physical_constraint** | **0.000** | 1.000 | ⚠️ 静态漏了 10 条 |
+| **logic_deviation** | **0.000** | 1.000 | ⚠️ 静态漏了 10 条 |
+| **logic_breakdown** | **0.000** | 1.000 | ⚠️ 静态漏了 8 条 |
+
+**这正是论文要讲的故事**：静态能便宜地抓掉 4 类（37/72 = 51%），
+但**逻辑类 18 条 + data_compliance 7 条完全抓不到**（35/72 = 49%），必须靠沙箱。
+级联用 **71.4% 的沙箱调用率** 达到了 **100% 召回**。
+
+> ⚠️ 但要注意：这里的"静态抓 4 类"是**因为注入缺陷刚好是静态可判定的形态**。
+> 真实 LLM 幻觉更隐蔽，静态增益会低很多。见 P2-2。
+
+### 5.5 回归测试
+
+| 脚本 | 检查内容 | 当前状态 |
+|---|---|---|
+| `scripts/check_golden.py` | 10 条 golden 样本的行为是否与标签一致 | **10/10 ✅** |
+| `scripts/check_timeout_diagnosis.py` | 慢但正确 vs 死循环的区分 | **2/2 ✅** |
+| `scripts/label_dataset.py --audit` | 标签是否与执行结果一致 | 剩 1 类官方 taxonomy 限制 |
+
+> ⚠️ golden 样本之前有 8 条是 `not_executable`（缺 `fn_name`/`call_args`），
+> 根本跑不起来，等于只有静态阶段在测。已修好，见 P0-4。
+
+---
+
+## 6. 还没解决的问题（下次从这里开始）
+
+> ✅ **本次会话已解决**：P0-1（call 注入是死代码）、P0-2（超时判定）、
+> P0-3（注入必须真的改变输出）、P1-3（级联接上 decisive/uncertain 语义）、
+> 以及新发现的 P0-4（golden 样本跑不起来）、P0-5（标签体系不对齐官方）、
+> P1-4（缺按类型分解）、P2-2（新增规则必须做 FP 体检）。
+> 下面标注 ✅ 的是已修的，**未标注的才是还要做的**。
+
+### ✅ P0-1：call 模式注入的缺陷完全测不出来（已修）
+
+**现象**：22 个 call 模式的注入样本，全部 `ok`——即**沙箱完全没发现**。
+
+**原因**：`identification` 类型的注入是往函数体末尾追加 `undeclared_value` 这个表达式。但 Python 语义下：
+
+```python
+def largestSumAfterKNegations(self, A, K):
+    ...
+    return sum(A)      # ← 这里已经 return 了
+    undeclared_value   # ← 追加在这后面，永远执行不到
+```
+
+**追加在 `return` 之后的代码是死代码**，所以既不报错，函数返回值也完全正确。11 个 `exception` 是别的类型（`while True` 之类）才触发的。
+
+**修法**：注入要插在 **`return` 语句之前**，而不是函数体末尾。
+
+### ✅ P0-2：stdio 模式 20 个 timeout 没被判定（已修）
+
+`physical_constraint` 类型注入的是 `while True: pass`，跑 5 秒还是超时 → 被标成 inconclusive → 不算检出。
+
+**这是设计问题**：超时**确实**是这个幻觉类型的特征（死循环），但我们把超时一律当成"无法判定"，于是这类样本全部漏检。**这 20 条就是动态策略 recall 只有 0.766 的主因之一**（51 个 FN 里有 20 个在这）。
+
+**修法**：区分两种超时：
+- **代码自身死循环** → 是幻觉信号（`physical_constraint`）
+- **沙箱太慢 / 启动开销** → 才是 inconclusive
+
+⚠️ **实际实现和原设想不同**：原设想是"超时后用 `faulthandler` 拿栈回溯，看是不是卡在用户代码里"。
+实测发现**这样不行**——慢但正确的程序也在用户代码里自旋，栈同样指向用户代码，
+会把每个慢程序都误判成缺陷（实测踩过）。
+
+**最终做法**：超时后**把预算放大 4 倍（至少 10 秒）再跑一次**——
+- 跑完了 → 之前是环境慢 → inconclusive
+- 还是超时 → 代码卡死 → 算检出（`status="hang"`）
+
+回归测试：`scripts/check_timeout_diagnosis.py`（2/2 通过）。
+
+### ✅ P0-5：标签体系没有对齐 CodeHalu 官方机制（已修，本次会话重点）
+
+**问题**：原来的类别名（`calculate_boundary` 等）和官方 `halu_type`（`Calculate_Boundary_Hallucination` 等）
+对不上，是**我们自己发明的分类体系**；而且类别是按**文件名**硬编码推断的，没用 JSON 里自带的 `halu_type`。
+
+**修法**：
+- 新增 `src/codehalu_labels.py`，把官方 `eval.py` 的 `programming_halus` 异常映射表**逐字移植**；
+- 任务级标签改用 JSON 自带的 `halu_type` 字段；
+- 新增 `scripts/label_dataset.py`，按官方机制给**任意**代码打标（不限于注入样本），
+  并且可以 `--audit` 校验已有标签是否与执行结果一致。
+
+**副作用**：官方表里 `ZeroDivisionError` 属于 `data_compliance` 而不是 `calculate_boundary`，
+所以原来的 `calculate_boundary` 注入（`print(10/0)`）**标签是错的**，已改成 `math.exp(100000)` → `OverflowError`。
+
+### ✅ P0-4：golden 样本根本跑不起来（已修）
+
+**问题**：`data/golden/samples.jsonl` 里 10 条有 8 条是 `not_executable`——
+缺 `fn_name` / `call_args` / `expected_value`，沙箱直接返回"样本缺少可执行入口"。
+等于说**动态阶段几乎没被测过**。
+
+**修法**：
+1. golden 样本补齐 `fn_name` / `call_args` / `expected_value`；
+2. 修 `src/sandbox.py` 的 harness bug：没有 `class Solution` 时，
+   `_target = _ns` 是个 **dict**，`getattr(dict, "add")` 必然失败 → 改成 `_ns[_fn_name]`；
+3. `resource_open` 样本原来引用一个不存在的文件 → 改成自包含（自己先写文件再读）；
+4. `div_zero` 的类别从 `data_compliance` 改成 `calculate_boundary`（对齐官方表）。
+
+回归测试：`scripts/check_golden.py`（10/10 通过）。
+
+### ✅ P0-3：stdio 模式 9 个注入样本 `ok`（完全漏检）（已修）
+
+`logic_deviation` / `logic_breakdown` 的注入是"翻转一个比较运算符"。有时翻转的那个比较**不影响最终输出**（比如在一条永远不走的分支里，或者翻转后结果恰好相同），所以输出仍然正确。
+
+**修法**：注入后**先验证输出确实变了**——如果翻转前后输出一样，这个注入是无效的，换一个翻转点或换一种注入方式。
+
+**实际实现**：不是"翻转前跑一次、翻转后跑一次"（那要跑两遍），而是
+**枚举所有比较点逐个翻转**，每个变体都跑一遍沙箱，**只接受 `status == "wrong_output"` 的那个**。
+这样既排除了"翻转了但输出没变"，也排除了"翻转后走进了另一条抛异常的路"（那会重新归类样本）。
+
+副作用：逻辑类样本数从 18 降到 16（2 个无效注入被剔掉）。
+审计工具还额外抓到 **3 条 `logic_breakdown->data_compliance`**——翻转后走进了 `ValueError` 的路，
+这类样本原本会被错标。
+
+### 🟡 P1-1：实验设计的"预算轴"是错的
+
+**现在的做法**：`experiments/run_budget_sweep.py` 扫 timeout = `0.05 / 0.2 / 1.0 / 5.0` 秒。
+
+**问题**：timeout **不是预算轴**。它只影响"超时类"样本的判定，对正常样本耗时毫无影响。而且实测 Python 解释器启动就要 **30.8ms**，所以 `budget=0.05s` 时几乎每个动态样本都超时 → 全判幻觉。扫出来的曲线是假的。
+
+**正确的预算轴**应该是：
+- **sandbox_rate**（动态执行占比），或者
+- **总耗时**
+
+产出 **Pareto 前沿**（覆盖率 vs 总耗时），而不是 timeout 网格。
+
+### ✅ P1-2：`src/cascade.py` 的预算切分是空操作（已修）
+
+```python
+remaining = max(0.01, timeout_s - static.elapsed_ms / 1000.0)
+```
+
+静态分析实测只花 **0.4ms**，减掉等于没减。语义上没起到"预算切分"的作用。
+
+**修法**：直接把完整预算给沙箱，删掉那个误导性的减法。
+
+### ✅ P1-3：级联策略还没接上新的 decisive/uncertain 语义（已修）
+
+`src/cascade.py` 和 `src/runner.py` 还在用旧的 `static.score >= high` / `<= low` 两端阈值。但现在静态分析已经拆成 `decisive_score` 和 `routing_score` 两个分数了，级联应该改成：
+- `decisive_score` 高 → 直接定罪
+- `routing_score` 高 → 决定要不要花沙箱时间
+
+**实际实现**（`src/cascade.py` 已重写）：
+
+```python
+if static.decisive_score >= high:      # 证明有错，不用跑沙箱
+    return CascadeResult(predicted=True, used_sandbox=False, decision="static_decisive")
+
+if not has_oracle(sample) and static.routing_score < low:
+    return CascadeResult(predicted=False, used_sandbox=False, decision="static_clear")
+
+dynamic = run_sandbox(sample, timeout_s=timeout_s)   # 其余都跑沙箱
+```
+
+`has_oracle()` 的含义：**没有可比对的答案时，沙箱只能看出"抛了异常"，看不出"答案错了"**，
+这种样本除非静态已经很可疑，否则不值得花沙箱时间。
+
+`src/runner.py` 也接上了 `inconclusive` 统计和**按类型分解**。
+
+**效果**：级联 Recall 从"测不出"变成 **1.000**，沙箱调用率 71.4%。
+
+### ✅ P1-4：指标维度不足（已修）
+
+`src/metrics.py` 的 `binary_scores` 只有总体 P/R/F1。研究需要：
+- **按幻觉类型分解的检出率**（logic 类静态抓不到，正是级联增益的来源）
+- 覆盖率-耗时前沿
+
+**已加**：`src/runner.py::evaluate()` 现在返回 `per_type`（每个类别的 tp/fp/fn/tn），
+`print_per_type()` 打印分解表，结果写进 `results/preexp_per_type.json`。
+
+**还没加**：覆盖率-耗时前沿（Pareto）——这是 P1-1 的一部分，一起做。
+
+### 🟢 P2-1：沙箱安全性
+
+- 没有内存/CPU 限制。CodeHalu 的 `reliability_guard` 用 `resource.setrlimit`，**Windows 上不可用**，需要跨平台方案（Windows Job Object / `psutil`）
+- 目前 `scripts/prepare_data.py` 生成的样本执行的都是 benchmark 自带代码，**风险可控**；但如果要跑真实 LLM 生成的样本，这个必须先解决
+
+### 🟢 P2-2：注入方式与真实幻觉分布有差距
+
+现在的注入是"正确解 + 尾部追加错误语句"，标签是自造的。真实 LLM 幻觉更隐蔽（就地改写、错 API 调用）。这个局限**必须写进论文 limitation**。
+
+### 🟢 P2-3：真实 LLM 样本还没做
+
+第 3 点的"扩数据"里，真实 LLM 生成样本这件事预实验阶段可以推迟到正式实验。
+
+### ✅ P2-4：临时探针脚本没清理（已修）
+
+`scripts/_probe_*.py`（8 个）是一次性调试脚本，**本次会话已全部删除**。
+
+### 🟢 P2-5：项目还没纳入 git
+
+`git status` 报 `not a git repository`。建议先 `git init` 并提交一个基线，否则改坏了没法回滚。
+
+---
+
+## 7. 下一步的执行顺序
+
+```
+[✓] 1. 修 call 模式注入：插到 return 之前            → P0-1（已完成）
+[✓] 2. 区分"死循环超时"和"环境慢超时"            → P0-2（已完成）
+[✓] 3. 注入后验证输出确实改变                       → P0-3（已完成）
+[✓] 4. 级联策略接上 decisive/uncertain + inconclusive → P1-3（已完成）
+[✓] 5. 指标加"按幻觉类型分解"                       → P1-4（已完成）
+[ ] 6. 改实验设计：sandbox_rate 扫参 + Pareto 前沿  → P1-1  ← 下一步
+[ ] 7. 沙箱安全限制（跨平台）                       → P2-1
+[ ] 8. git init                                        → P2-5
+[ ] 9. 真实 LLM 样本                                → P2-3
+```
+
+**下次开工直接做第 6 步**：扫 `sandbox_rate` 而不是 timeout，产出 Pareto 前沿。
+数据已经齐了（`evaluate()` 返回 `per_type`），改 `experiments/` 下的脚本即可。
+
+---
+
+## 8. 怎么跑
+
+### 环境
+```powershell
+cd e:\vscode_py\nlp
+.\.venv\Scripts\activate
+pip install -r requirements.txt
+pip install numpy scipy      # CodeHalu harness 依赖
+```
+
+### 常用命令
+```powershell
+# 静态分析器误判率体检
+python scripts\measure_static_fp.py
+
+# 重建数据集 + 校验标签
+python scripts\prepare_data.py --per-type 8
+python scripts\verify_dataset.py
+
+# 按官方机制给代码打标 / 审计标签一致性
+python scripts\label_dataset.py --input data\processed\preexp_verified.jsonl --audit
+
+# 回归测试
+python scripts\check_golden.py                # golden 样本行为是否符合标签
+python scripts\check_timeout_diagnosis.py     # 慢程序 vs 死循环的区分
+
+# 三种策略对比
+python experiments\run_pre_experiment.py --timeout 1.0 --injected
+```
+
+### 目录结构
+```
+src/
+  schema.py          # Sample / Finding / StaticResult / DynamicResult / CascadeResult
+  static_analyzer.py # 静态分析（symtable 名字解析 + 规则）
+  compare.py         # 浮点容差输出比较
+  sandbox.py         # 沙箱执行（call + stdio 两种 oracle + 超时诊断）
+  cascade.py         # 级联策略（decisive/uncertain 语义）
+  runner.py          # 批量评估（含 inconclusive 统计 + 按类型分解）
+  metrics.py         # P/R/F1
+  codehalu_labels.py # CodeHalu 官方异常→类别映射表
+scripts/
+  prepare_data.py    # 造带标签样本
+  verify_dataset.py  # 校验标签可靠性
+  label_dataset.py   # 按官方机制打标 / 审计标签一致性
+  measure_static_fp.py
+  check_golden.py    # 回归测试：golden 样本行为
+  check_timeout_diagnosis.py  # 回归测试：超时分类
+  inspect_static_fp.py        # 打印被误判的参考解
+experiments/
+  run_pre_experiment.py
+  run_budget_sweep.py # ⚠️ 预算轴设计有问题
+data/
+  golden/samples.jsonl           # 10 条手工样本
+  processed/preexp_injected.jsonl # 180 条（未校验）
+  processed/preexp_verified.jsonl # 130 条（已校验）← 用这个
+third_party/CodeHalu/            # 第三方 benchmark
+```
+
+---
+
+## 9. 重要提醒（容易踩的坑）
+
+1. **不要用 `preexp_injected.jsonl` 做实验**，用 `preexp_verified.jsonl`。前者含 25 个标签本身不可靠的 task（含它们的注入负样本）。
+
+2. **CodeHalu 的 `starter_code` 不含 `from typing import List`**。题面里 `List[int]` 这种注解在 harness 里会 NameError。sandbox 的 harness 已经预导入了 `typing`，但你自己写新 harness 时要注意。
+
+3. **CodeHalu 的任务级 `halu_type` 是数据集自带的**，但**样本级标签不在 JSON 里**——官方是**跑出来**的（看抛什么异常）。
+   我们现在用 `src/codehalu_labels.py` 移植的官方映射表，注入只是"造负样本的手段"，不再是"定义分类体系"。
+
+4. **`solutions[0]` 不保证正确**。已实测 90 个 task 里 25 个不通过自己的测试。
+
+5. **CodeHalu 的 `input` 字段格式特殊**：call 任务是 `[[-2, 3, 4], 1]`（JSON 数组）或是 `['"23"']`（**字符串里带引号**，要用 `ast.literal_eval` 兜底）。stdio 任务的 `input` 可能是 list 而不是 str。
+
+6. **解释器启动 ≈ 30.8ms**，这是动态策略的主要固定成本，所有耗时分析都要把它算进去。
+
+7. **CodeHalu 的 `reliability_guard` 在 Windows 上失效**（`resource` 模块 Unix 专有）。
+
+8. **超时 ≠ 幻觉，但也不一定是不确定**。现在分三种：`hang`（代码卡死，算检出）、
+   `timeout`（环境慢，算 inconclusive）、正常结束。
+   **只看一次栈回溯不足以区分**"死循环"和"慢程序"——要用"放大预算再跑一次"。
+
+9. **官方异常映射表里 `ZeroDivisionError` 属于 `data_compliance` 而不是 `calculate_boundary`**。
+   `calculate_boundary` 的官方签名是 `OverflowError` / `StopIteration`。
+
+10. **官方 taxonomy 无法区分 `logic_deviation` 和 `logic_breakdown`**——两者都表现为"跑通了但答案错"。
+    这是分类体系的固有限制，不是我们的 bug。
+
+---
+
+## 10. 改动文件清单（本次会话）
+
+| 文件 | 状态 | 说明 |
+|---|---|---|
+## 10. 改动文件清单
+
+### 上一会话
+
+| 文件 | 状态 | 说明 |
+|---|---|---|
+| `src/static_analyzer.py` | 重写 | symtable 名字解析、decisive/uncertain 二分、noisy-OR、模块实际探测 |
+| `src/sandbox.py` | 重写 | call oracle、并发、inconclusive、harness 修复 |
+| `src/compare.py` | 新增 | 浮点容差比较 |
+| `src/schema.py` | 修改 | Finding 加 severity；StaticResult 加 decisive_score/routing_score；Sample 加 call_args/expected_value |
+| `scripts/prepare_data.py` | 修改 | 纳入 call 任务、多 test case、call 模式注入进函数体 |
+| `scripts/measure_static_fp.py` | 新增 | 静态 FP 体检 |
+| `scripts/verify_dataset.py` | 新增 | 标签校验 |
+
+### 本会话
+
+| 文件 | 状态 | 说明 |
+|---|---|---|
+| `src/codehalu_labels.py` | **新增** | CodeHalu 官方异常→类别映射表（逐字移植 `eval.py`） |
+| `src/static_analyzer.py` | 修改 | 新增 `overflow_risk` / `unbounded_recursion` 两条 decisive 规则 |
+| `src/sandbox.py` | 修改 | 修 harness 的 `getattr(dict, ...)` bug；**新增超时诊断**（hang vs timeout） |
+| `src/cascade.py` | **重写** | 接上 decisive/uncertain 语义；新增 `has_oracle()` |
+| `src/runner.py` | 修改 | 优先读 `preexp_verified.jsonl`；统计 inconclusive；**新增按类型分解** |
+| `src/schema.py` | 修改 | 去掉重复的 `exception_name` 字段；Sample 加 `task_halu_type` / `label_source` |
+| `scripts/prepare_data.py` | 修改 | 标签改用 JSON 自带 `halu_type`；注入改为官方异常签名；**逻辑注入加输出校验** |
+| `scripts/verify_dataset.py` | 修改 | 坏 task 的**负样本也一起丢**（原来只丢正样本） |
+| `scripts/label_dataset.py` | **新增** | 按官方机制打标 / `--audit` 审计标签一致性 |
+| `scripts/check_golden.py` | **新增** | 回归测试：golden 样本行为（10/10） |
+| `scripts/check_timeout_diagnosis.py` | **新增** | 回归测试：超时分类（2/2） |
+| `scripts/inspect_static_fp.py` | **新增** | 打印被误判的参考解 |
+| `data/golden/samples.jsonl` | 修改 | 补齐 `fn_name` / `call_args` / `expected_value`（原来 8/10 跑不起来） |
+| `experiments/run_pre_experiment.py` | 修改 | 打印按类型分解；`--dataset` 参数 |
+| `HANDOVER.md` | 修改 | 全面更新（分类体系、结果、遗留问题） |
+
+### 仍未改
+
+| 文件 | 说明 |
+|---|---|
+| `experiments/run_budget_sweep.py` | 预算轴设计待重做（P1-1）→ **下一步** |
+| `src/metrics.py` | 只有总体 P/R/F1；按类型分解做在 `runner.py` 里了 |
+| 沙箱资源限制 | 跨平台方案待做（P2-1） |

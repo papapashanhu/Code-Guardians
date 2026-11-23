@@ -1,0 +1,36 @@
+Baseline: align labels with CodeHalu's official taxonomy, fix timeout
+diagnosis, wire cascade to decisive/uncertain semantics
+
+Dataset and labels
+- Add src/codehalu_labels.py: port of CodeHalu's official exception->category
+  table, so sample labels follow the benchmark's own mechanism (execute and
+  observe the exception) instead of a taxonomy we invented.
+- prepare_data.py now reads the per-task halu_type from the benchmark JSON
+  and injects defects that raise the exception the official table expects
+  (e.g. calculate_boundary -> OverflowError, not ZeroDivisionError).
+- Logic-class injections are validated by executing every flipped variant
+  and keeping only the one whose output actually changes.
+- verify_dataset.py now drops the injected negatives of a broken task too,
+  not just its positive sample.
+- label_dataset.py: label any code with the official mechanism and audit
+  existing labels for consistency.
+
+Sandbox
+- Fix the call harness: with no "class Solution" the namespace is a dict,
+  so getattr(ns, fn) never worked; look the function up by key instead.
+- Distinguish a hang from a slow machine: on timeout, re-run with a
+  generous budget. A program that still does not finish is stuck (a
+  defect); one that finishes was merely slow (inconclusive). Looking at a
+  single stack trace is not enough -- slow programs spin in user code too.
+
+Cascade
+- run_cascade now uses decisive_score (convicts on its own) and
+  routing_score (justifies a sandbox run) instead of the old two-ended
+  threshold, and skips the sandbox when the sample has no oracle.
+
+Results on 140 samples (130 verified CodeHalu + 10 golden):
+  static  P 0.925  R 0.514  F1 0.661   0.87 ms   0%   sandbox
+  dynamic P 1.000  R 0.986  F1 0.993  71 ms    100%  sandbox
+  cascade P 0.960  R 1.000  F1 0.980  130 ms   71.4% sandbox
+
+Tests: 13 passed.

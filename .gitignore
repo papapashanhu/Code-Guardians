@@ -1,0 +1,30 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Generated results and datasets
+results/
+data/processed/
+*.log
+
+# Third-party benchmark data (~320 MB).
+#
+# CodeHalu is vendored under third_party/CodeHalu so that the official
+# evaluation logic (eval.py, testing_utils.py) stays readable next to the
+# code that cites it.  The benchmark JSON files are NOT committed: they are
+# ~320 MB and are fetched separately.
+#
+# To restore them:
+#   python scripts\download_data.py
+third_party/CodeHalu/benchmarks/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
