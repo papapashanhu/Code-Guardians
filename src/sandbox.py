@@ -31,6 +31,7 @@ import tempfile
 import textwrap
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 
 from src.compare import call_output_matches, stdout_matches
@@ -436,7 +437,40 @@ def _run_single(sample: Sample, timeout_s: float) -> DynamicResult:
 
 
 def run_sandbox(sample: Sample, timeout_s: float = DEFAULT_TIMEOUT_S) -> DynamicResult:
-    return _run_single(sample, timeout_s)
+    """Judge one sample.
+
+    When the sample carries several test cases (``meta["all_cases"]``),
+    the sample is run against each of them and the *first* failing case
+    decides -- the same rule the benchmark applies to reference solutions.
+    Judging on a single case would let a flaky candidate pass.
+    """
+    cases = (sample.meta or {}).get("all_cases") or []
+    if not cases:
+        return _run_single(sample, timeout_s)
+
+    total_started = time.perf_counter()
+    for stdin, expected in cases:
+        probe = replace(
+            sample,
+            stdin=stdin,
+            expected_stdout=expected,
+        )
+        result = _run_single(probe, timeout_s)
+        if result.status == "ok":
+            continue
+        # The first failing case decides.  Report the time the whole
+        # sample took, not just the failing case.
+        return replace(
+            result,
+            elapsed_ms=(time.perf_counter() - total_started) * 1000,
+        )
+
+    return DynamicResult(
+        predicted=False,
+        status="ok",
+        elapsed_ms=(time.perf_counter() - total_started) * 1000,
+        detail="passed",
+    )
 
 
 def run_sandbox_batch(
