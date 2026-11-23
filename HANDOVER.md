@@ -448,14 +448,63 @@ hallucination rate: 15.1%
 ⚠️ **注意**：只有 27 条 `undetermined`（超时等无法判定的），
 说明 stdio 重写 + 3 个 test case 的判定方式足够可靠。
 
-### 5.8 🔄 三种策略在真实 LLM 数据上的表现（P1-1 前置）
+### 5.8 ✅ 三种策略在真实 LLM 数据上的表现（论文主结果）
 
-正在跑：4432 条 × 3 种策略。这组数字才是论文的**主结果**，
-注入数据集的结果只能作为对照。
+数据集：`data/processed/realllm_labeled.jsonl`（**4468 条**，含 golden 的 10 条）
 
-> ⚠️ 修了一个 bug：`--dataset` 之前必须同时加 `--injected` 才会生效，
-> 否则只跑 golden 的 10 条。已修（`load_samples` 现在把 `injected_path`
-> 本身当作"要加载"的信号）。
+| 策略 | Precision | Recall | F1 | p50 | p95 | 沙箱调用率 |
+|---|---|---|---|---|---|---|
+| 静态 | 0.803 | **0.156** | 0.262 | 0.7 ms | 10.9 ms | 0% |
+| 动态 | **1.000** | **1.000** | **1.000** | 479 ms | 1408 ms | 100% |
+| 级联 | 0.963 | **1.000** | 0.981 | 487 ms | 1347 ms | 96.5% |
+
+**按幻觉类型分解（级联）**：
+
+| 类别 | tp | fp | fn | recall | precision |
+|---|---|---|---|---|---|
+| `logic_deviation` | 518 | 0 | 0 | 1.000 | 1.000 |
+| `identification` | 47 | 0 | 0 | 1.000 | 1.000 |
+| `external_source` | 31 | 0 | 0 | 1.000 | 1.000 |
+| `data_compliance` | 16 | 0 | 0 | 1.000 | 1.000 |
+| `calculate_boundary` | 2 | 0 | 0 | 1.000 | 1.000 |
+| `physical_constraint` | 2 | 0 | 0 | 1.000 | 1.000 |
+| `structural_access` | 1 | 0 | 0 | 1.000 | 1.000 |
+| `correct`（负样本） | 61 | **26** | 0 | 1.000 | **0.701** |
+
+**三个必须写进论文的发现**：
+
+**① 静态分析在真实 LLM 上几乎失效。**
+注入数据集上召回 0.514，真实 LLM 上只剩 **0.156**（掉了 3.3 倍）。
+原因很直接：注入的缺陷恰好是静态可判定的形态，而真实模型的错误
+大多藏在逻辑里。**这是本工作最重要的结论之一**——任何声称
+"静态分析能有效检测 LLM 代码幻觉"的说法，测的都是人造缺陷。
+
+**② 但级联的召回仍是 1.000。**
+静态抓不到的东西，沙箱全抓到了。级联的价值不在"提升召回"，
+而在**用最便宜的手段做尽可能多的定罪**——虽然这批数据里静态的
+增益比预期小（96.5% 的样本还是得跑沙箱）。
+
+**③ 26 个假阳性全部来自静态阶段。**
+级联 precision 0.963 < 动态 1.000，说明静态阶段**净添乱了**。
+在真实 LLM 数据上，静态阶段的收益（多省 3.5% 的沙箱调用）
+远小于代价（26 个误判）。**这是一个诚实的负面结果，必须写出来。**
+
+> ⚠️ 这直接改变了下一步的方向：与其优化静态规则，
+> 更值得做的是**减少静态阶段的假阳性**（收紧阈值 / 只保留
+> 高置信度的规则），让它从"帮倒忙"变成"锦上添花"。
+
+### 5.9 ⚠️ 打标与实验必须用同一套判定方式
+
+第一版真实 LLM 实验跑出动态 precision **0.685**，是假象：
+打标阶段用了 benchmark 的 stdio 重写，实验阶段没��。
+**288 个假阳性全是 `'return' outside function`**——打标时已经排除了。
+
+已修：
+- `src/sandbox.py` 的 `run_sandbox()` 现在会跑完 `meta["all_cases"]`
+  里的所有 test case，**第一个失败的 case 决定结果**
+- `scripts/check_label_runner_agreement.py` 专门检查两个阶段是否一致
+
+现在一致性是 **300/300 (100%)**。
 
 ---
 
@@ -645,14 +694,36 @@ dynamic = run_sandbox(sample, timeout_s=timeout_s)   # 其余都跑沙箱
 [✓] 3. 注入后验证输出确实改变                       → P0-3（已完成）
 [✓] 4. 级联策略接上 decisive/uncertain + inconclusive → P1-3（已完成）
 [✓] 5. 指标加"按幻觉类型分解"                       → P1-4（已完成）
+[✓] 8. git init + 提交基线                            → P2-5（已完成）
+[✓] 9. 真实 LLM 样本（4432 条，全部打标）              → P2-3（已完成）
 [ ] 6. 改实验设计：sandbox_rate 扫参 + Pareto 前沿  → P1-1  ← 下一步
 [ ] 7. 沙箱安全限制（跨平台）                       → P2-1
-[ ] 8. git init                                        → P2-5
-[ ] 9. 真实 LLM 样本                                → P2-3
 ```
 
-**下次开工直接做第 6 步**：扫 `sandbox_rate` 而不是 timeout，产出 Pareto 前沿。
-数据已经齐了（`evaluate()` 返回 `per_type`），改 `experiments/` 下的脚本即可。
+**下一步做第 6 步，但目标变了。**
+
+真实 LLM 数据带来的新事实：
+- 静态召回只有 0.156，级联的沙箱调用率是 **96.5%**（不是预期的 70%）
+- 级联 precision 0.963 **低于** 动态的 1.000 —— 静态阶段在**净添乱**
+
+所以第 6 步要做的不只是"扫参出 Pareto"，还要回答：
+
+1. **收紧静态阈值能不能消掉那 26 个假阳性？**
+   扫 `high` 阈值（0.8 / 0.9 / 0.95）+ 扫 `sandbox_rate`，画出
+   "级联 vs 纯动态"的帕累托前沿。**如果静态永远打不过纯动态，
+   就要诚实地写出来**——这本身是个有价值的结论。
+
+2. **哪些静态规则在真实 LLM 上是安全的？**
+   用 `results/preexp_rows.csv` 按规则拆开 26 个假阳性，
+   看是哪条规则在误报（很可能是 `module_not_found` 或 `undefined_name`
+   把合法代码判死了）。
+
+3. **测量静态阶段真正的价值**：
+   在 4468 条里，静态**独立定罪**了 61 条幻觉（`correct` 那行的 tp=61）。
+   这 61 条如果都靠沙箱要花 61 × 479 ms ≈ 29 秒。
+   这是静态阶段**真实的**（虽然很小的）贡献。
+
+**预期产出**：一张 Pareto 前沿图 + 一张按规则的 FP 归因表。
 
 ---
 
@@ -678,12 +749,29 @@ python scripts\verify_dataset.py
 # 按官方机制给代码打标 / 审计标签一致性
 python scripts\label_dataset.py --input data\processed\preexp_verified.jsonl --audit
 
+# ---- 真实 LLM 数据集 ----
+# 1) 抽取候选解（test case 按 task 存一份，不在每个样本里重复）
+python scripts\prepare_realllm_dataset.py --max-candidates 12
+# 2) 按官方机制打标（跑 test case，异常 -> 类别），12 并发约 7 分钟
+python scripts\label_realllm.py `
+    --input data\processed\realllm_candidates.jsonl `
+    --cases data\processed\realllm_candidates_cases.json `
+    --output data\processed\realllm_labeled.jsonl `
+    --timeout 5.0 --max-cases 3 --workers 12
+
 # 回归测试
 python scripts\check_golden.py                # golden 样本行为是否符合标签
 python scripts\check_timeout_diagnosis.py     # 慢程序 vs 死循环的区分
+python scripts\check_stdio_rewrite.py         # stdio 重写能否让候选解跑起来
+python scripts\check_parallel_consistency.py  # 并发与串行结果是否一致
+python scripts\check_label_runner_agreement.py --input data\processed\realllm_labeled.jsonl
 
-# 三种策略对比
-python experiments\run_pre_experiment.py --timeout 1.0 --injected
+# 三种策略对比（--workers 是必须的，串行跑 4468 条要一个多小时）
+python experiments\run_pre_experiment.py --timeout 5.0 --workers 12 `
+    --dataset data\processed\realllm_labeled.jsonl
+
+# 错误归因
+python scripts\analyse_errors.py
 ```
 
 ### 目录结构
