@@ -24,6 +24,12 @@ def main() -> None:
         default=None,
         help="指定数据集路径（默认优先用已校验的 preexp_verified.jsonl）",
     )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="并发评估的样本数（每个样本在子进程里跑，所以是 I/O bound）",
+    )
     args = parser.parse_args()
 
     samples = load_samples(use_injected=args.injected, injected_path=args.dataset)
@@ -37,7 +43,13 @@ def main() -> None:
     all_rows = []
     per_type_all: dict[str, dict] = {}
     for name in ("static", "dynamic", "cascade"):
-        result = evaluate(name, samples, timeout_s=args.timeout, high=args.high)
+        result = evaluate(
+            name,
+            samples,
+            timeout_s=args.timeout,
+            high=args.high,
+            workers=args.workers,
+        )
         summaries.append(result["summary"])
         all_rows.extend(result["rows"])
         per_type_all[name] = result.get("per_type", {})

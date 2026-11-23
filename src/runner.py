@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from src.cascade import run_cascade, run_dynamic, run_static
@@ -39,13 +40,67 @@ def load_samples(use_injected: bool, injected_path: str | None = None) -> list[S
     return samples
 
 
+def _judge_one(
+    name: str,
+    sample: Sample,
+    timeout_s: float,
+    high: float,
+    low: float,
+) -> tuple[bool, float, dict, bool]:
+    """Run one strategy on one sample.
+
+    Returns ``(predicted, elapsed_ms, extra, inconclusive)``.  Kept
+    separate from :func:`evaluate` so the samples can be judged
+    concurrently.
+    """
+    if name == "static":
+        static = run_static(sample)
+        pred = static.predicts(high)
+        elapsed = static.elapsed_ms
+        extra = {
+            "decision": "static_only",
+            "static_score": static.score,
+            "used_sandbox": False,
+            "detail": ",".join(f.rule for f in static.findings),
+        }
+        return pred, elapsed, extra, False
+
+    if name == "dynamic":
+        dynamic = run_dynamic(sample, timeout_s=timeout_s)
+        extra = {
+            "decision": dynamic.status,
+            "static_score": None,
+            "used_sandbox": True,
+            "detail": dynamic.detail,
+        }
+        return dynamic.predicted, dynamic.elapsed_ms, extra, dynamic.inconclusive
+
+    cascade = run_cascade(sample, timeout_s=timeout_s, high=high, low=low)
+    extra = {
+        "decision": cascade.decision,
+        "static_score": cascade.static.score,
+        "used_sandbox": cascade.used_sandbox,
+        "detail": cascade.dynamic.detail
+        if cascade.dynamic
+        else ",".join(f.rule for f in cascade.static.findings),
+    }
+    return cascade.predicted, cascade.elapsed_ms, extra, cascade.inconclusive
+
+
 def evaluate(
     name: str,
     samples: list[Sample],
     timeout_s: float,
     high: float = 0.8,
     low: float = 0.2,
+    workers: int = 1,
 ) -> dict:
+    """Judge every sample with one strategy and summarise the outcome.
+
+    ``workers`` > 1 judges the samples concurrently.  Every sample runs in
+    its own subprocess, so the work is I/O bound and threads overlap the
+    interpreter start-up that dominates a short sample.
+    """
     y_true: list[bool] = []
     y_pred: list[bool] = []
     times: list[float] = []
@@ -57,46 +112,20 @@ def evaluate(
         lambda: {"tp": 0, "fp": 0, "fn": 0, "tn": 0}
     )
 
-    for sample in samples:
-        if name == "static":
-            static = run_static(sample)
-            pred = static.predicts(high)
-            elapsed = static.elapsed_ms
-            extra = {
-                "decision": "static_only",
-                "static_score": static.score,
-                "used_sandbox": False,
-                "detail": ",".join(f.rule for f in static.findings),
-            }
-        elif name == "dynamic":
-            dynamic = run_dynamic(sample, timeout_s=timeout_s)
-            pred = dynamic.predicted
-            elapsed = dynamic.elapsed_ms
-            extra = {
-                "decision": dynamic.status,
-                "static_score": None,
-                "used_sandbox": True,
-                "detail": dynamic.detail,
-            }
+    def work(sample: Sample):
+        return _judge_one(name, sample, timeout_s, high, low)
+
+    if workers > 1 and len(samples) > 1:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            outcomes = list(pool.map(work, samples))
+    else:
+        outcomes = [work(sample) for sample in samples]
+
+    for sample, (pred, elapsed, extra, is_inconclusive) in zip(samples, outcomes):
+        if extra.get("used_sandbox"):
             sandbox_used += 1
-            if dynamic.inconclusive:
-                inconclusive += 1
-        else:
-            cascade = run_cascade(sample, timeout_s=timeout_s, high=high, low=low)
-            pred = cascade.predicted
-            elapsed = cascade.elapsed_ms
-            extra = {
-                "decision": cascade.decision,
-                "static_score": cascade.static.score,
-                "used_sandbox": cascade.used_sandbox,
-                "detail": cascade.dynamic.detail
-                if cascade.dynamic
-                else ",".join(f.rule for f in cascade.static.findings),
-            }
-            if cascade.used_sandbox:
-                sandbox_used += 1
-            if cascade.inconclusive:
-                inconclusive += 1
+        if is_inconclusive:
+            inconclusive += 1
 
         y_true.append(sample.is_hallucination)
         y_pred.append(pred)
