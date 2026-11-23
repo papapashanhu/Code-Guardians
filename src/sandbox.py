@@ -133,12 +133,52 @@ def _stdio_harness(code: str) -> str:
     )
 
 
+def _stdio_wrapped_harness(code: str) -> str:
+    """Build a script for a standard-input program written as a *function*.
+
+    Some candidates are not valid scripts: models routinely write a
+    top-level ``return`` inside a loop, which only parses inside a
+    function.  The benchmark rewrites such candidates into a function body
+    before running them; this harness does the same, so the sandbox
+    measures a candidate the way the benchmark does.
+
+    The rewrite itself lives in :mod:`src.codehalu_stdio` because it is a
+    faithful port of the benchmark's own transformation.
+    """
+    from src.codehalu_stdio import rewrite_as_function
+
+    rewritten = rewrite_as_function(code)
+    return (
+        "import sys\n"
+        "import traceback\n"
+        f"_rewritten = {rewritten!r}\n"
+        "try:\n"
+        "    _ns = dict(globals())\n"
+        '    _ns["__name__"] = "__main__"\n'
+        '    exec(compile(_rewritten, "<sample>", "exec"), _ns, _ns)\n'
+        '    _ns["code"]()\n'
+        "except Exception as _exc:\n"
+        "    traceback.print_exc()\n"
+        f'    sys.stderr.write("{ERROR_MARKER}%s:%s\\n" % (type(_exc).__name__, _exc))\n'
+        "    sys.exit(2)\n"
+    )
+
+
 def _build_script(sample: Sample) -> str | None:
     """Return the script to run, or None when the sample cannot be executed."""
     if sample.mode == "call":
         if not sample.fn_name:
             return None
         return _call_harness(sample.code, sample.fn_name, sample.call_args or [])
+    meta = sample.meta or {}
+    if meta.get("wrap_stdio") == "auto":
+        from src.codehalu_stdio import needs_function_rewrite
+
+        if needs_function_rewrite(sample.code):
+            return _stdio_wrapped_harness(sample.code)
+        return _stdio_harness(sample.code)
+    if meta.get("wrap_stdio"):
+        return _stdio_wrapped_harness(sample.code)
     return _stdio_harness(sample.code)
 
 

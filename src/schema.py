@@ -33,6 +33,17 @@ class Sample:
     #                           and mapping the raised exception to a
     #                           category (the benchmark's own scheme)
     label_source: str = "unknown"
+    # Extra provenance for samples mined from the benchmark's LLM-generated
+    # candidates.  Kept as a free-form mapping so the dataclass does not
+    # have to grow a field for every new provenance detail.  The keys used
+    # by the real-LLM pipeline are:
+    #   task_id        - the benchmark task the candidate came from
+    #   solution_index - index inside the task's ``solutions`` array
+    #                    (0 is the reference solution, so > 0 is model
+    #                    output)
+    #   all_cases      - every test case of the task, as
+    #                    (stdin, expected stdout) pairs
+    meta: Optional[dict[str, Any]] = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -54,6 +65,7 @@ class Sample:
             expected_value=data.get("expected_value"),
             task_halu_type=data.get("task_halu_type"),
             label_source=data.get("label_source", "unknown"),
+            meta=data.get("meta"),
         )
 
 
