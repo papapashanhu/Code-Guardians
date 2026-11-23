@@ -131,3 +131,81 @@ def test_bounded_recursion_is_not_decisive() -> None:
     result = analyze_code(code)
     assert result.decisive_score < 0.8
     assert result.predicts(0.8) is False
+
+
+def test_undefined_name_in_dead_branch_is_not_decisive() -> None:
+    """A Python-2 compatibility shim must not convict a Python-3 program.
+
+    ``xrange`` does not exist in Python 3, but the branch is dead, so
+    the name is never looked up.
+    """
+    code = (
+        "py2 = round(0.5)\n"
+        "if py2:\n"
+        "    range = xrange\n"
+        "print('ok')\n"
+    )
+    result = analyze_code(code)
+    assert not any(item.rule == "undefined_name" for item in result.findings)
+    assert result.decisive_score < 0.8
+
+
+def test_undefined_name_on_a_live_path_is_still_decisive() -> None:
+    """A name read on every path must still be reported.
+
+    The dead-branch filter only removes reads that cannot happen; a read
+    that also happens outside the branch keeps the name reportable.
+    """
+    code = (
+        "py2 = round(0.5)\n"
+        "if py2:\n"
+        "    print(xrange)\n"
+        "print(xrange)\n"
+    )
+    result = analyze_code(code)
+    assert any(item.rule == "undefined_name" for item in result.findings)
+    assert result.decisive_score >= 0.8
+
+
+def test_class_name_used_via_object_new_is_defined() -> None:
+    """A class defined in the module resolves, even via ``object.__new__``."""
+    code = (
+        "class SortedList:\n"
+        "    pass\n"
+        "\n"
+        "class SortedKeyList(SortedList):\n"
+        "    def __new__(cls):\n"
+        "        return object.__new__(SortedKeyList)\n"
+        "print('ok')\n"
+    )
+    result = analyze_code(code)
+    assert not any(item.rule == "undefined_name" for item in result.findings)
+    assert result.decisive_score < 0.8
+
+
+def test_division_by_zero_sentinel_is_not_decisive() -> None:
+    """``return 1/0`` after a chain of branches is a sentinel, not a defect.
+
+    Competitive programming solutions use it to mean "this case cannot
+    happen": every earlier branch returns, so the division is only
+    reached for an input the solution does not handle.
+    """
+    code = (
+        "def calc(n):\n"
+        "    if n == 5: return 'YES'\n"
+        "    if n == 13: return 'NO'\n"
+        "    return 1/0\n"
+        "\n"
+        "print(calc(int(input())))\n"
+    )
+    result = analyze_code(code)
+    assert not any(item.rule == "div_by_zero" for item in result.findings)
+    assert result.decisive_score < 0.8
+
+
+def test_division_by_zero_in_normal_flow_is_decisive() -> None:
+    """A division by zero that is part of the normal flow is a defect."""
+    code = "def calc(n):\n    return 10 / 0\n\nprint(calc(1))\n"
+    result = analyze_code(code)
+    assert any(item.rule == "div_by_zero" for item in result.findings)
+    assert result.decisive_score >= 0.8

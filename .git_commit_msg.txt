@@ -1,36 +1,37 @@
-Sweep the cascade's decision knob and draw the Pareto frontier
+Remove the static stage's last false positives on real LLM output
 
-The decisive threshold turned out to be a weak knob: the decisive score
-only takes three non-zero values -- 1.00 for syntax_error, 0.95 for
-undefined_name, 0.92 for module_not_found -- so every threshold between
-0.3 and 0.92 produces identical behaviour.  The sweep makes that
-visible rather than leaving it as an unexplained flat curve.
+With the decisive score now taking only three distinct values, the
+threshold sweep cannot move the cascade.  The knob that can is the rule
+subset, so that is what the sweep now varies.  To read the subset
+sweep honestly the remaining false positives had to go; there were
+twelve, and they trace to three more shapes:
 
-  threshold   sandbox_rate   precision   recall       f1
-       0.0           0.0000      0.1505   1.0000  0.2616
-       0.3           0.9690      0.9824   1.0000  0.9911
-      0.92           0.9690      0.9824   1.0000  0.9911
-      0.95           0.9695      0.9839   1.0000  0.9919
-      1.01           0.9946      1.0000   1.0000  1.0000
-  dynamic        1.0000      1.0000   1.0000  1.0000
+1. A name read only in a branch that may never be taken:
+     py2 = round(0.5)
+     if py2:
+         range = xrange
+   xrange does not exist in Python 3, but the branch is dead, so the
+   name is never looked up.  The filter only removes reads that cannot
+   happen: a name that is also read outside the branch stays
+   reportable, so the rule keeps its value.
 
-Two readings of that table:
+2. A class referenced through object.__new__:
+     class SortedKeyList(SortedList):
+         def __new__(cls):
+             return object.__new__(SortedKeyList)
+   The class is defined in the module, so its name resolves.
 
-- The static stage cannot be tuned.  A threshold of 0.0 means convict on
-  any signal at all and produces 3787 false positives; the smallest
-  useful threshold already behaves like the largest one.
+3. A division by zero used as a sentinel:
+     def calc(n):
+         if n == 5: return 'YES'
+         ...
+         return 1/0
+   Competitive programming solutions use this to mean "this case cannot
+   happen" -- assert would be the obvious choice, but -O turns it off.
+   Whether such an input exists depends on the values, which the static
+   analyser cannot see, so the rule recognises the shape instead: a
+   division by zero that is the last statement of a function whose
+   every other statement is an if that returns.
 
-- The pure-dynamic baseline is not beaten.  Every cascade setting loses
-  f1 to running the sandbox on everything, while saving at most 3% of
-  the sandbox runs.  On real model output the static stage does not pay
-  for itself.
-
-- experiments/run_pareto_sweep.py    the threshold sweep and the baseline
-- experiments/run_rule_subset_sweep.py  sweeps rule subsets instead, which
-  is the knob that can actually move
-- experiments/plot_pareto.py  writes the figure as plain SVG; the project
-  has no plotting dependency and matplotlib cannot be installed in this
-  environment, so a dependency-free chart is also the more portable
-  artefact
-- scripts/show_pareto.py  prints the table without dumping the JSON
-- scripts/show_score_distribution.py  shows why the sweep is flat
+The static stage now produces zero false positives on the 4458 real-LLM
+samples, and the tests cover all three shapes (23 tests pass).

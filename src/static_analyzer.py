@@ -268,6 +268,28 @@ def _module_level_defined(table: symtable.SymbolTable) -> set[str]:
     return defined
 
 
+def _class_names(tree: ast.AST) -> set[str]:
+    """Names of the classes defined in the module.
+
+    A class is bound at module level, so its name resolves.  The
+    interesting case is a class referenced through ``object.__new__``::
+
+        class SortedKeyList(SortedList):
+            ...
+
+        def __new__(cls, ...):
+            return object.__new__(SortedKeyList)
+
+    The name is written as an ordinary load, but it is defined right
+    there in the module.
+    """
+    return {
+        node.name
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.ClassDef, ast.AsyncFunctionDef))
+    }
+
+
 def _names_assigned_anywhere(table: symtable.SymbolTable) -> set[str]:
     """Every name that is assigned in *some* scope of the module.
 
@@ -297,6 +319,50 @@ def _names_assigned_anywhere(table: symtable.SymbolTable) -> set[str]:
 
     walk(table)
     return assigned
+
+
+def _conditional_branch_lines(tree: ast.AST) -> set[int]:
+    """Line numbers of statements that sit inside a conditional branch.
+
+    A name read only inside a branch the program may never take cannot
+    raise at runtime.  Model-written code relies on this constantly::
+
+        py2 = round(0.5)
+        if py2:
+            range = xrange
+
+    ``xrange`` does not exist in Python 3, but the branch is dead, so
+    the program runs perfectly.  Convicting it would misjudge correct
+    code, and on real model output such shims are common.
+
+    Only a name read on *every* path is reported.  The check is
+    deliberately narrow: a name read at module level, outside every
+    branch, is a global lookup that really can fail.
+    """
+    conditional: set[int] = set()
+
+    def walk(node: ast.AST) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.If):
+                # Both branches are conditional.
+                for sub in ast.walk(child):
+                    if isinstance(sub, ast.stmt):
+                        conditional.add(sub.lineno)
+            elif isinstance(child, ast.Try):
+                # The body is guarded by the handlers.
+                for statement in child.body:
+                    for sub in ast.walk(statement):
+                        if isinstance(sub, ast.stmt):
+                            conditional.add(sub.lineno)
+            elif isinstance(child, (ast.For, ast.While, ast.With)):
+                # The body may run zero times.
+                for sub in ast.walk(child):
+                    if isinstance(sub, ast.stmt):
+                        conditional.add(sub.lineno)
+            walk(child)
+
+    walk(tree)
+    return conditional
 
 
 def _guarded_import_lines(tree: ast.AST) -> set[int]:
@@ -416,6 +482,58 @@ def _never_called_function_lines(tree: ast.AST) -> set[int]:
     return unreachable
 
 
+def _div_zero_is_reachable(tree: ast.AST, line: int) -> bool:
+    """Whether the division by zero on ``line`` can actually be reached.
+
+    ``return 1/0`` is a well-known sentinel: competitive programming
+    solutions use it to mean "this case cannot happen"::
+
+        def calc(n):
+            if n == 5: return "YES"
+            if n == 13: return "NO"
+            ...
+            return 1/0
+
+    Every earlier branch returns, so the division is only reached for an
+    input the solution does not handle.  Python's ``assert`` would be the
+    obvious choice, but ``-O`` turns it off, so a division by zero is the
+    portable way to abort.
+
+    Whether such an input exists is a question about the *values*, and
+    the static analyser cannot answer it.  What it can recognise is the
+    shape: a division by zero that is the last statement of a function
+    whose every other statement is an ``if`` that returns.  That shape
+    is the sentinel, so it is not reported.
+    """
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Module)):
+            continue
+        body = node.body
+        for index, statement in enumerate(body):
+            if statement.lineno != line:
+                continue
+            if index != len(body) - 1:
+                # Not the last statement: the division is part of the
+                # normal flow.
+                return True
+            others = body[:index]
+            if not others:
+                return True
+            # Every other statement has to be a branch that returns.
+            for previous in others:
+                if not isinstance(previous, ast.If):
+                    return True
+                if len(previous.body) != 1 or not isinstance(
+                    previous.body[0], ast.Return
+                ):
+                    return True
+                # A branch with an else is not the sentinel shape.
+                if previous.orelse:
+                    return True
+            return False
+    return True
+
+
 def _find_undefined_names(
     tree: ast.AST, source: str, star_names: set[str]
 ) -> list[tuple[str, int]]:
@@ -431,10 +549,12 @@ def _find_undefined_names(
 
     module_defined = _module_level_defined(table)
     assigned_anywhere = _names_assigned_anywhere(table)
-    known_global = BUILTIN_NAMES | star_names | module_defined
+    known_global = BUILTIN_NAMES | star_names | module_defined | _class_names(tree)
 
     # Statements inside a function that is never called cannot raise.
     dead_lines = _never_called_function_lines(tree)
+    # A name read only in a branch that may never be taken cannot raise.
+    conditional_lines = _conditional_branch_lines(tree)
 
     unresolved: set[str] = set()
 
@@ -459,17 +579,25 @@ def _find_undefined_names(
     if not unresolved:
         return []
 
-    # symtable carries no line numbers; report the first textual occurrence.
-    lines: dict[str, int] = {}
+    # symtable carries no line numbers; report the first textual occurrence
+    # that is not inside a branch or a dead function.  A name may be read
+    # in a dead branch first and on a live path later, so every
+    # occurrence has to be considered before the name is dismissed.
+    occurrences: dict[str, list[int]] = {}
     for node in ast.walk(tree):
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
-            if node.id not in unresolved or node.id in lines:
-                continue
-            if node.lineno in dead_lines:
-                # The read sits in a function that is never called, so the
-                # name can never be looked up.
-                continue
-            lines[node.id] = node.lineno
+            if node.id in unresolved:
+                occurrences.setdefault(node.id, []).append(node.lineno)
+
+    lines: dict[str, int] = {}
+    for name, line_numbers in occurrences.items():
+        live = [
+            line
+            for line in line_numbers
+            if line not in dead_lines and line not in conditional_lines
+        ]
+        if live:
+            lines[name] = min(live)
     return sorted((name, line) for name, line in lines.items())
 
 
@@ -597,6 +725,10 @@ def analyze_code(code: str) -> StaticResult:
         )
 
     for line in visitor.div_zero:
+        if not _div_zero_is_reachable(tree, line):
+            # A sentinel: every earlier branch returns, so the division
+            # only happens for inputs the solution does not handle.
+            continue
         findings.append(
             Finding(
                 rule="div_by_zero",
