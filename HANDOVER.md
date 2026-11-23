@@ -505,9 +505,17 @@ dynamic = run_sandbox(sample, timeout_s=timeout_s)   # 其余都跑沙箱
 
 `scripts/_probe_*.py`（8 个）是一次性调试脚本，**本次会话已全部删除**。
 
-### 🟢 P2-5：项目还没纳入 git
+### ✅ P2-5：项目还没纳入 git（已修）
 
-`git status` 报 `not a git repository`。建议先 `git init` 并提交一个基线，否则改坏了没法回滚。
+已 `git init` 并提交基线（`4ba1acb`）。`.gitignore` 排除了：
+`.venv/`、`__pycache__/`、`results/`、`data/processed/`、编辑器目录，
+以及 `third_party/CodeHalu/benchmarks/`（**~320 MB**，HuggingFace 上有公开版本，
+恢复方法见 `scripts/download_data.py`）。
+
+官方 `eval.py` / `testing_utils.py` 这些小文件**保留在版本控制里**——
+论文里要引用官方的判定逻辑，放在旁边方便对照。
+
+提交前跑通了全部 13 个测试（`pytest`）。
 
 ---
 
