@@ -1,27 +1,28 @@
-"""Print the experiment summary in a readable table."""
+"""Print the main experiment summary in a compact table."""
 from __future__ import annotations
 
 import json
-import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def main() -> None:
-    path = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "results" / "preexp_summary.json"
-    summaries = json.loads(path.read_text(encoding="utf-8"))
-
-    print(
-        f"{'strategy':10s} {'n':>6s} {'prec':>7s} {'recall':>7s} {'f1':>7s} "
-        f"{'p50_ms':>9s} {'p95_ms':>10s} {'sandbox':>8s} {'incon':>6s}"
+    payload = json.loads(
+        (ROOT / "results" / "preexp_summary.json").read_text(encoding="utf-8")
     )
-    print("-" * 78)
-    for s in summaries:
+    header = (
+        f"{'strategy':10s} {'n':>6s} {'prec':>7s} {'recall':>7s} {'f1':>7s} "
+        f"{'acc':>7s} {'p50_ms':>9s} {'sandbox':>8s} {'inconc':>7s}"
+    )
+    print(header)
+    print("-" * len(header))
+    for row in payload:
         print(
-            f"{s['strategy']:10s} {s['n']:6d} {s['precision']:7.4f} {s['recall']:7.4f} "
-            f"{s['f1']:7.4f} {s['p50_ms']:9.1f} {s['p95_ms']:10.1f} "
-            f"{s['sandbox_rate']:8.4f} {s['inconclusive']:6d}"
+            f"{row['strategy']:10s} {row['n']:>6d} {row['precision']:>7.4f} "
+            f"{row['recall']:>7.4f} {row['f1']:>7.4f} {row['accuracy']:>7.4f} "
+            f"{row['p50_ms']:>9.1f} {row['sandbox_rate']:>8.4f} "
+            f"{row['inconclusive']:>7d}"
         )
 
 

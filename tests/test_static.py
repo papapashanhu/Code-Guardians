@@ -209,3 +209,37 @@ def test_division_by_zero_in_normal_flow_is_decisive() -> None:
     result = analyze_code(code)
     assert any(item.rule == "div_by_zero" for item in result.findings)
     assert result.decisive_score >= 0.8
+
+
+def test_typing_name_in_annotation_is_not_decisive() -> None:
+    """A judge harness provides the typing names, so an annotation is fine.
+
+    LeetCode-style runners have ``from typing import List`` in scope, so a
+    solution that annotates with ``List[int]`` and never imports it runs
+    perfectly.
+    """
+    code = (
+        "class Solution:\n"
+        "    def largestSumAfterKNegations(self, A: List[int], K: int) -> int:\n"
+        "        A.sort()\n"
+        "        return sum(A)\n"
+    )
+    result = analyze_code(code)
+    assert not any(item.rule == "undefined_name" for item in result.findings)
+    assert result.decisive_score < 0.8
+
+
+def test_typing_name_used_in_code_is_still_decisive() -> None:
+    """A typing name used in real code is not an annotation.
+
+    ``List[int]()`` is a call, not an annotation, so the missing import
+    really would fail at runtime.
+    """
+    code = (
+        "class Solution:\n"
+        "    def build(self, A: List[int]) -> int:\n"
+        "        return len(List[int]())\n"
+    )
+    result = analyze_code(code)
+    assert any(item.rule == "undefined_name" for item in result.findings)
+    assert result.decisive_score >= 0.8

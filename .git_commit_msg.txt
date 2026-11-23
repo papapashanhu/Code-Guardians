@@ -1,37 +1,21 @@
-Remove the static stage's last false positives on real LLM output
+Stop convicting typing names that only appear in annotations
 
-With the decisive score now taking only three distinct values, the
-threshold sweep cannot move the cascade.  The knob that can is the rule
-subset, so that is what the sweep now varies.  To read the subset
-sweep honestly the remaining false positives had to go; there were
-twelve, and they trace to three more shapes:
+The injected set turned up three false positives that the real-LLM set
+did not have, all the same shape:
 
-1. A name read only in a branch that may never be taken:
-     py2 = round(0.5)
-     if py2:
-         range = xrange
-   xrange does not exist in Python 3, but the branch is dead, so the
-   name is never looked up.  The filter only removes reads that cannot
-   happen: a name that is also read outside the branch stays
-   reportable, so the rule keeps its value.
+    class Solution:
+        def largestSumAfterKNegations(self, A: List[int], K: int) -> int:
 
-2. A class referenced through object.__new__:
-     class SortedKeyList(SortedList):
-         def __new__(cls):
-             return object.__new__(SortedKeyList)
-   The class is defined in the module, so its name resolves.
+List is never imported, but a LeetCode-style judge harness has
+"from typing import List" in scope, so the solution runs perfectly.
+Whether an annotation resolves depends on the harness, not on the
+solution, so a name used only in annotations is not a defect.
 
-3. A division by zero used as a sentinel:
-     def calc(n):
-         if n == 5: return 'YES'
-         ...
-         return 1/0
-   Competitive programming solutions use this to mean "this case cannot
-   happen" -- assert would be the obvious choice, but -O turns it off.
-   Whether such an input exists depends on the values, which the static
-   analyser cannot see, so the rule recognises the shape instead: a
-   division by zero that is the last statement of a function whose
-   every other statement is an if that returns.
+The distinction is by node, not by line: "List[int]()" on the same line
+as an annotation is a call, not an annotation, and the missing import
+really would fail.  A name is annotation-only when every occurrence of
+it is inside an annotation; one occurrence in real code is enough to
+make it a genuine runtime lookup.
 
-The static stage now produces zero false positives on the 4458 real-LLM
-samples, and the tests cover all three shapes (23 tests pass).
+The static stage now produces zero false positives on both datasets:
+4458 real-LLM samples and 130 injected samples.  25 tests pass.

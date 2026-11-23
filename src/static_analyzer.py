@@ -38,6 +38,42 @@ from src.schema import Finding, StaticResult
 
 BUILTIN_NAMES = set(dir(builtins)) | {"__name__", "__file__", "__package__", "self", "cls"}
 
+#: Names that a judge harness typically provides.  LeetCode-style
+#: harnesses run a solution with ``from typing import List, Optional`` and
+#: friends already in scope, so a solution that annotates with
+#: ``List[int]`` without importing it works perfectly.
+TYPING_NAMES = {
+    "List",
+    "Dict",
+    "Set",
+    "Tuple",
+    "Optional",
+    "Union",
+    "Any",
+    "Callable",
+    "Iterable",
+    "Iterator",
+    "Sequence",
+    "Mapping",
+    "Deque",
+    "DefaultDict",
+    "Counter",
+    "TypeVar",
+    "Generic",
+    "Type",
+    "ClassVar",
+    "Final",
+    "Literal",
+    "NoReturn",
+    "Awaitable",
+    "Coroutine",
+    "AsyncIterator",
+    "Generator",
+    "ListNode",
+    "TreeNode",
+    "Node",
+}
+
 SEVERITY_DECISIVE = "decisive"
 SEVERITY_UNCERTAIN = "uncertain"
 
@@ -321,6 +357,73 @@ def _names_assigned_anywhere(table: symtable.SymbolTable) -> set[str]:
     return assigned
 
 
+def _annotation_only_names(tree: ast.AST) -> set[str]:
+    """Names that are only ever used inside a type annotation.
+
+    A solution written for a LeetCode-style judge annotates like this::
+
+        class Solution:
+            def largestSumAfterKNegations(self, A: List[int], K: int) -> int:
+
+    ``List`` is not imported, but the judge's harness has
+    ``from typing import List`` in scope, so the solution runs perfectly.
+    Whether an annotation resolves depends on the environment, not on
+    the solution, so a name used only in annotations is not a defect.
+
+    The distinction is by *node*, not by line: ``List[int]()`` on the
+    same line as an annotation is a call, not an annotation.
+    """
+    annotation_nodes: set[int] = set()
+    code_nodes: set[int] = set()
+
+    def mark(node: ast.AST, annotation: bool) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.Name):
+                (annotation_nodes if annotation else code_nodes).add(id(child))
+                continue
+            mark(child, annotation)
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            annotations = [node.returns]
+            args = node.args
+            annotations.extend(args.posonlyargs)
+            annotations.extend(args.args)
+            annotations.extend(args.kwonlyargs)
+            if args.vararg is not None:
+                annotations.append(args.vararg)
+            if args.kwarg is not None:
+                annotations.append(args.kwarg)
+            for annotation in annotations:
+                if annotation is None:
+                    continue
+                mark(annotation, True)
+        elif isinstance(node, ast.AnnAssign):
+            if node.annotation is not None:
+                mark(node.annotation, True)
+
+    # Everything else that is read at runtime.
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            if id(node) not in annotation_nodes:
+                code_nodes.add(id(node))
+
+    # A name is annotation-only when *every* occurrence of it is inside an
+    # annotation.  One occurrence in real code is enough to make the name
+    # a genuine runtime lookup.
+    used_in_code: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and id(node) in code_nodes:
+            used_in_code.add(node.id)
+
+    annotation_only: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and id(node) in annotation_nodes:
+            annotation_only.add(node.id)
+
+    return annotation_only - used_in_code
+
+
 def _conditional_branch_lines(tree: ast.AST) -> set[int]:
     """Line numbers of statements that sit inside a conditional branch.
 
@@ -583,6 +686,8 @@ def _find_undefined_names(
     # that is not inside a branch or a dead function.  A name may be read
     # in a dead branch first and on a live path later, so every
     # occurrence has to be considered before the name is dismissed.
+    annotation_names = _annotation_only_names(tree)
+
     occurrences: dict[str, list[int]] = {}
     for node in ast.walk(tree):
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
@@ -591,6 +696,13 @@ def _find_undefined_names(
 
     lines: dict[str, int] = {}
     for name, line_numbers in occurrences.items():
+        if name in annotation_names:
+            # The name is only used in a type annotation.  Whether that
+            # annotation resolves depends on the harness: a LeetCode-style
+            # runner has ``from typing import List`` already in scope, so a
+            # solution that annotates with ``List[int]`` and never imports
+            # it works perfectly.
+            continue
         live = [
             line
             for line in line_numbers
