@@ -1,36 +1,36 @@
-Baseline: align labels with CodeHalu's official taxonomy, fix timeout
-diagnosis, wire cascade to decisive/uncertain semantics
+Sweep the cascade's decision knob and draw the Pareto frontier
 
-Dataset and labels
-- Add src/codehalu_labels.py: port of CodeHalu's official exception->category
-  table, so sample labels follow the benchmark's own mechanism (execute and
-  observe the exception) instead of a taxonomy we invented.
-- prepare_data.py now reads the per-task halu_type from the benchmark JSON
-  and injects defects that raise the exception the official table expects
-  (e.g. calculate_boundary -> OverflowError, not ZeroDivisionError).
-- Logic-class injections are validated by executing every flipped variant
-  and keeping only the one whose output actually changes.
-- verify_dataset.py now drops the injected negatives of a broken task too,
-  not just its positive sample.
-- label_dataset.py: label any code with the official mechanism and audit
-  existing labels for consistency.
+The decisive threshold turned out to be a weak knob: the decisive score
+only takes three non-zero values -- 1.00 for syntax_error, 0.95 for
+undefined_name, 0.92 for module_not_found -- so every threshold between
+0.3 and 0.92 produces identical behaviour.  The sweep makes that
+visible rather than leaving it as an unexplained flat curve.
 
-Sandbox
-- Fix the call harness: with no "class Solution" the namespace is a dict,
-  so getattr(ns, fn) never worked; look the function up by key instead.
-- Distinguish a hang from a slow machine: on timeout, re-run with a
-  generous budget. A program that still does not finish is stuck (a
-  defect); one that finishes was merely slow (inconclusive). Looking at a
-  single stack trace is not enough -- slow programs spin in user code too.
+  threshold   sandbox_rate   precision   recall       f1
+       0.0           0.0000      0.1505   1.0000  0.2616
+       0.3           0.9690      0.9824   1.0000  0.9911
+      0.92           0.9690      0.9824   1.0000  0.9911
+      0.95           0.9695      0.9839   1.0000  0.9919
+      1.01           0.9946      1.0000   1.0000  1.0000
+  dynamic        1.0000      1.0000   1.0000  1.0000
 
-Cascade
-- run_cascade now uses decisive_score (convicts on its own) and
-  routing_score (justifies a sandbox run) instead of the old two-ended
-  threshold, and skips the sandbox when the sample has no oracle.
+Two readings of that table:
 
-Results on 140 samples (130 verified CodeHalu + 10 golden):
-  static  P 0.925  R 0.514  F1 0.661   0.87 ms   0%   sandbox
-  dynamic P 1.000  R 0.986  F1 0.993  71 ms    100%  sandbox
-  cascade P 0.960  R 1.000  F1 0.980  130 ms   71.4% sandbox
+- The static stage cannot be tuned.  A threshold of 0.0 means convict on
+  any signal at all and produces 3787 false positives; the smallest
+  useful threshold already behaves like the largest one.
 
-Tests: 13 passed.
+- The pure-dynamic baseline is not beaten.  Every cascade setting loses
+  f1 to running the sandbox on everything, while saving at most 3% of
+  the sandbox runs.  On real model output the static stage does not pay
+  for itself.
+
+- experiments/run_pareto_sweep.py    the threshold sweep and the baseline
+- experiments/run_rule_subset_sweep.py  sweeps rule subsets instead, which
+  is the knob that can actually move
+- experiments/plot_pareto.py  writes the figure as plain SVG; the project
+  has no plotting dependency and matplotlib cannot be installed in this
+  environment, so a dependency-free chart is also the more portable
+  artefact
+- scripts/show_pareto.py  prints the table without dumping the JSON
+- scripts/show_score_distribution.py  shows why the sweep is flat
