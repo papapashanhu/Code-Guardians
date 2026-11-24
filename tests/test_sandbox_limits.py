@@ -73,3 +73,15 @@ def test_limits_serialise() -> None:
         "max_processes": 8,
         "file_size_mb": 4,
     }
+
+
+def test_output_newlines_are_translated() -> None:
+    """The sandbox's output must use LF, like ``text=True`` would give.
+
+    Windows pipes end their lines with CRLF while the benchmark's
+    expected output uses LF.  Without the translation a correct program
+    fails every case, and the sandbox reports a false positive.
+    """
+    stdout, _stderr, _code, _timed_out = _execute("print('a\\nb')\n", 30.0, None)
+    assert "\r" not in stdout
+    assert stdout == "a\nb\n"

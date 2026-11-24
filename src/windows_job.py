@@ -266,9 +266,24 @@ def _run_windows(
         kernel32.CloseHandle(job.handle)
 
     return (
-        out.decode("utf-8", errors="replace") if isinstance(out, bytes) else (out or ""),
-        err.decode("utf-8", errors="replace") if isinstance(err, bytes) else (err or ""),
+        _as_text(out),
+        _as_text(err),
         popen.returncode,
         timed_out,
         applied,
     )
+
+
+def _as_text(data) -> str:
+    """Decode a pipe's bytes the way ``subprocess.run(text=True)`` would.
+
+    Windows pipes end their lines with CRLF, while the benchmark's
+    expected output uses LF.  ``text=True`` translates the newlines on
+    the way out, and the comparison depends on that: a program whose
+    output is otherwise correct would otherwise fail every case.
+    """
+    if data is None:
+        return ""
+    if isinstance(data, str):
+        return data
+    return data.decode("utf-8", errors="replace").replace("\r\n", "\n")

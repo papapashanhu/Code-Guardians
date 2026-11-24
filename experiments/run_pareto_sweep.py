@@ -193,6 +193,12 @@ def main() -> None:
     parser.add_argument("--workers", type=int, default=12)
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument(
+        "--tag",
+        type=str,
+        default="",
+        help="输出文件的后缀；默认由数据集文件名推导",
+    )
+    parser.add_argument(
         "--thresholds",
         type=str,
         default=",".join(str(t) for t in DEFAULT_THRESHOLDS),
@@ -255,16 +261,23 @@ def main() -> None:
     out_dir = ROOT / "results"
     out_dir.mkdir(exist_ok=True)
 
+    # The two datasets get their own files, so both frontiers can be
+    # kept and plotted side by side.
+    tag = args.tag or Path(args.dataset).stem.replace("_labeled", "")
+
     payload = {"baseline": baseline, "sweep": sweep}
-    json_path = out_dir / "pareto_frontier.json"
+    json_path = out_dir / f"pareto_frontier_{tag}.json"
     json_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    csv_path = out_dir / "pareto_frontier.csv"
+    csv_path = out_dir / f"pareto_frontier_{tag}.csv"
     with csv_path.open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=list(sweep[0].keys()))
+        fieldnames = list(sweep[0].keys())
+        writer = csv.DictWriter(handle, fieldnames=fieldnames)
         writer.writeheader()
         writer.writerows(sweep)
-        writer.writerow(baseline)
+        # The baseline row carries one extra key, which the shared
+        # fieldnames do not have.
+        writer.writerow({key: baseline.get(key) for key in fieldnames})
 
     print(f"\nwrote {json_path}\n{csv_path}")
 

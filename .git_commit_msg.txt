@@ -1,51 +1,23 @@
-Limit the sandbox's resources: memory, processes, and the process tree
+Translate the sandbox's newlines the way text=True would
 
-The sandbox ran each sample in a fresh interpreter with a wall-clock
-timeout and nothing else.  A sample could allocate without bound, fork
-without limit, and -- because a timeout killed only the direct child --
-leave its own children running after the sandbox had given up.  A paper
-that runs untrusted model output needs those holes closed.
+Hardening the sandbox on Windows changed a verdict, and the cause was
+not the limits: the pipes are read in binary, so a Windows pipe's CRLF
+line endings survived into the comparison, while the benchmark's
+expected output uses LF.  A correct program therefore failed every
+case, and the sandbox reported it as a false positive.
 
-The limits are applied by the parent, because the child cannot do it
-portably: resource.setrlimit does not exist on Windows, and the Windows
-equivalents live in a job object that only the parent can set up.
+Five samples flipped on the real-LLM set -- all of them slow but
+correct programs that the old subprocess.run path had got right, because
+text=True translates the newlines on the way out.
 
-On Unix the child limits itself with setrlimit before it runs any user
-code, exactly as before.
+  strategy     R(inj)   R(real)   P(inj)   P(real)  F1(inj)  F1(real)
+  dynamic      0.9846    1.0000   1.0000    0.9926   0.9922    0.9963
+  cascade      1.0000    1.0000   1.0000    0.9911   1.0000    0.9955
 
-On Windows the parent creates a job object with a memory cap and an
-active-process cap, then puts the child into it.  The interesting
-detail is the timing: assigning a process that is already running is
-refused before Windows 8, but Windows 8 and later allow it, including
-a process that is itself already inside a job -- which is the normal
-case when the experiment runs from a terminal, an editor or a CI agent.
-Starting the child suspended and assigning it before it runs also
-works, but then the parent has to drive CreateProcessW by hand, which
-means reimplementing handle inheritance and command-line quoting.  The
-nested-job route keeps the whole launch inside subprocess.Popen.
+The fix restores the old behaviour, and a test now pins it: the
+sandbox's output must not contain a carriage return.
 
-Two limits are deliberately not claimed:
-
-- The CPU limit.  JOB_OBJECT_LIMIT_PROCESS_TIME is rejected with
-  ERROR_INVALID_PARAMETER whenever the process is already inside a job,
-  which is the normal case here.  The wall-clock timeout covers it, and
-  closing the job kills the whole tree.
-- The file-size limit.  Windows has no equivalent for a job object.
-
-Both are reported by describe() rather than assumed, so a run never
-claims to be constrained when it is not.
-
-Verified, not assumed:
-
-- a sample that allocates past the cap dies with MemoryError;
-- a sample that spawns a child and hangs leaves no survivor behind;
-- an ordinary sample is unaffected;
-- the experiment's verdicts are unchanged.
-
-30 tests pass.
-
-- src/sandbox_limits.py   the limits, and the Unix side of them
-- src/windows_job.py      the job object, and the Windows side
-- tests/test_sandbox_limits.py  the checks above, as tests
-- scripts/check_sandbox_limits.py     the same checks, runnable by hand
-- scripts/check_process_tree_kill.py   the tree-cleanup check
+This is worth stating plainly: a security change that silently flips
+verdicts is worse than no security change, because the numbers stop
+meaning what they meant.  The regression was caught by diffing the two
+implementations on one sample, not by the summary numbers.

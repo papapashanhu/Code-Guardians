@@ -227,7 +227,7 @@ def render(
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument(
-        "--input", type=str, default=str(ROOT / "results" / "pareto_frontier.json")
+        "--input", type=str, default=str(ROOT / "results" / "pareto_frontier_realllm.json")
     )
     parser.add_argument(
         "--output", type=str, default=str(ROOT / "results" / "pareto_frontier.svg")
