@@ -35,7 +35,9 @@ from dataclasses import replace
 from pathlib import Path
 
 from src.compare import call_output_matches, stdout_matches
+from src.sandbox_limits import Limits, is_unix
 from src.schema import DynamicResult, Sample
+from src import windows_job
 
 # Marker written by the harness so the parent can tell a user-code error
 # apart from a harness error.
@@ -43,6 +45,68 @@ ERROR_MARKER = "__HALU_ERROR__:"
 
 DEFAULT_TIMEOUT_S = 2.0
 MAX_WORKERS = 8
+
+#: The limits every sandboxed process runs under.  They are generous on
+#: purpose: the experiment runs competitive-programming solutions, and a
+#: limit that is too tight would turn correct samples into inconclusive
+#: ones.  The point is to stop a runaway sample, not to police it.
+SANDBOX_LIMITS = Limits()
+
+
+def _limit_bootstrap(limits: Limits) -> str:
+    """The code the child runs before any user code.
+
+    On Unix the child applies the limits to itself, because the parent
+    cannot do it portably: ``resource.setrlimit`` does not exist on
+    Windows.  On Windows the parent puts the child into a job object
+    instead, so the child needs no bootstrap at all.
+
+    The bootstrap is deliberately small and cannot fail -- a limit that
+    cannot be applied is skipped rather than turning the sample into an
+    error.
+    """
+    if not is_unix():
+        # Windows: the parent's job object does the work.
+        return ""
+
+    settings = limits.to_dict()
+    return textwrap.dedent(
+        f"""
+        def _apply_sandbox_limits():
+            import resource as _resource
+            _settings = {settings!r}
+            try:
+                _mb = 1024 * 1024
+                for _name, _soft, _hard in (
+                    (_resource.RLIMIT_AS,
+                     _settings["memory_mb"] * _mb, _settings["memory_mb"] * _mb),
+                    (_resource.RLIMIT_CPU,
+                     _settings["cpu_seconds"], _settings["cpu_seconds"]),
+                    (_resource.RLIMIT_NPROC,
+                     _settings["max_processes"], _settings["max_processes"]),
+                    (_resource.RLIMIT_FSIZE,
+                     _settings["file_size_mb"] * _mb, _settings["file_size_mb"] * _mb),
+                ):
+                    try:
+                        _resource.setrlimit(_name, (_soft, _hard))
+                    except Exception:
+                        pass
+                try:
+                    _resource.setrlimit(_resource.RLIMIT_CORE, (0, 0))
+                except Exception:
+                    pass
+            except Exception:
+                # A limit that cannot be applied must not fail the sample.
+                pass
+
+        _apply_sandbox_limits()
+        """
+    )
+
+
+#: The bootstrap every generated script starts with.  It applies the
+#: resource limits before any user code runs.
+BOOTSTRAP = _limit_bootstrap(SANDBOX_LIMITS)
 
 
 def _call_harness(code: str, fn_name: str, call_args: list | None) -> str:
@@ -61,6 +125,7 @@ def _call_harness(code: str, fn_name: str, call_args: list | None) -> str:
         import sys
         import json
         import traceback
+        {BOOTSTRAP}
         from typing import List, Tuple, Dict, Set, Optional, Any, Union
         import math
         import itertools
@@ -119,6 +184,7 @@ def _stdio_harness(code: str) -> str:
         f"""
         import sys
         import traceback
+        {BOOTSTRAP}
 
         _code = {code!r}
 
@@ -152,6 +218,7 @@ def _stdio_wrapped_harness(code: str) -> str:
     return (
         "import sys\n"
         "import traceback\n"
+        f"{BOOTSTRAP}"
         f"_rewritten = {rewritten!r}\n"
         "try:\n"
         "    _ns = dict(globals())\n"
@@ -197,19 +264,39 @@ def _execute(
     timeout_s: float,
     stdin: str | None,
 ) -> tuple[str, str, int | None, bool]:
-    """Run ``script`` and return (stdout, stderr, returncode, timed_out)."""
+    """Run ``script`` and return (stdout, stderr, returncode, timed_out).
+
+    On Windows the child is started suspended, put into a job object
+    carrying the resource limits, and only then resumed -- that is the
+    only way to constrain a child that is already running, and the only
+    way that works when the parent is itself inside a job.
+    """
     with tempfile.TemporaryDirectory(prefix="codehalu_") as tmp:
         path = Path(tmp) / "sample.py"
         path.write_text(script, encoding="utf-8")
+        env = {"PYTHONIOENCODING": "utf-8", "PATH": os.environ.get("PATH", "")}
+        command = [sys.executable, "-I", str(path)]
+
+        if windows_job.is_windows():
+            stdout, stderr, returncode, timed_out, _ = windows_job.run_with_limits(
+                command,
+                SANDBOX_LIMITS,
+                cwd=tmp,
+                env=env,
+                stdin=stdin,
+                timeout_s=timeout_s,
+            )
+            return stdout, stderr, returncode, timed_out
+
         try:
             completed = subprocess.run(
-                [sys.executable, "-I", str(path)],
+                command,
                 input=stdin,
                 capture_output=True,
                 text=True,
                 timeout=timeout_s,
                 cwd=tmp,
-                env={"PYTHONIOENCODING": "utf-8", "PATH": os.environ.get("PATH", "")},
+                env=env,
             )
         except subprocess.TimeoutExpired:
             return "", "", None, True

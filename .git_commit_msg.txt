@@ -1,0 +1,51 @@
+Limit the sandbox's resources: memory, processes, and the process tree
+
+The sandbox ran each sample in a fresh interpreter with a wall-clock
+timeout and nothing else.  A sample could allocate without bound, fork
+without limit, and -- because a timeout killed only the direct child --
+leave its own children running after the sandbox had given up.  A paper
+that runs untrusted model output needs those holes closed.
+
+The limits are applied by the parent, because the child cannot do it
+portably: resource.setrlimit does not exist on Windows, and the Windows
+equivalents live in a job object that only the parent can set up.
+
+On Unix the child limits itself with setrlimit before it runs any user
+code, exactly as before.
+
+On Windows the parent creates a job object with a memory cap and an
+active-process cap, then puts the child into it.  The interesting
+detail is the timing: assigning a process that is already running is
+refused before Windows 8, but Windows 8 and later allow it, including
+a process that is itself already inside a job -- which is the normal
+case when the experiment runs from a terminal, an editor or a CI agent.
+Starting the child suspended and assigning it before it runs also
+works, but then the parent has to drive CreateProcessW by hand, which
+means reimplementing handle inheritance and command-line quoting.  The
+nested-job route keeps the whole launch inside subprocess.Popen.
+
+Two limits are deliberately not claimed:
+
+- The CPU limit.  JOB_OBJECT_LIMIT_PROCESS_TIME is rejected with
+  ERROR_INVALID_PARAMETER whenever the process is already inside a job,
+  which is the normal case here.  The wall-clock timeout covers it, and
+  closing the job kills the whole tree.
+- The file-size limit.  Windows has no equivalent for a job object.
+
+Both are reported by describe() rather than assumed, so a run never
+claims to be constrained when it is not.
+
+Verified, not assumed:
+
+- a sample that allocates past the cap dies with MemoryError;
+- a sample that spawns a child and hangs leaves no survivor behind;
+- an ordinary sample is unaffected;
+- the experiment's verdicts are unchanged.
+
+30 tests pass.
+
+- src/sandbox_limits.py   the limits, and the Unix side of them
+- src/windows_job.py      the job object, and the Windows side
+- tests/test_sandbox_limits.py  the checks above, as tests
+- scripts/check_sandbox_limits.py     the same checks, runnable by hand
+- scripts/check_process_tree_kill.py   the tree-cleanup check
