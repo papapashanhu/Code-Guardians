@@ -24,6 +24,7 @@ recall there says nothing about real model output.
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import sys
 from pathlib import Path
@@ -65,6 +66,7 @@ def main() -> None:
     args = parser.parse_args()
 
     results: dict[str, dict] = {}
+    all_rows: list[dict] = []
 
     for name in args.datasets.split(","):
         name = name.strip()
@@ -85,11 +87,14 @@ def main() -> None:
         )
 
         summaries = []
+        rows: list[dict] = []
         for strategy in ("static", "dynamic", "cascade"):
-            summary = evaluate(
+            outcome = evaluate(
                 strategy, samples, timeout_s=args.timeout, workers=args.workers
-            )["summary"]
+            )
+            summary = outcome["summary"]
             summaries.append(summary)
+            rows.extend(outcome["rows"])
             print(
                 f"  {strategy:8s} P={summary['precision']:.4f} "
                 f"R={summary['recall']:.4f} F1={summary['f1']:.4f} "
@@ -98,6 +103,7 @@ def main() -> None:
             )
 
         results[name] = {"balance": info, "summaries": summaries}
+        all_rows.extend(rows)
 
     # The comparison itself.
     if "injected" in results and "realllm" in results:
@@ -132,6 +138,14 @@ def main() -> None:
     out_path = out_dir / "dataset_comparison.json"
     out_path.write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"\nwrote {out_path}")
+
+    if all_rows:
+        rows_path = out_dir / "dataset_comparison_rows.csv"
+        with rows_path.open("w", newline="", encoding="utf-8") as handle:
+            writer = csv.DictWriter(handle, fieldnames=list(all_rows[0].keys()))
+            writer.writeheader()
+            writer.writerows(all_rows)
+        print(f"{rows_path}")
 
 
 if __name__ == "__main__":
