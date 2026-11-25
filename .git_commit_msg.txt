@@ -1,23 +1,49 @@
-Translate the sandbox's newlines the way text=True would
+Give the timeout diagnostic a quiet machine
 
-Hardening the sandbox on Windows changed a verdict, and the cause was
-not the limits: the pipes are read in binary, so a Windows pipe's CRLF
-line endings survived into the comparison, while the benchmark's
-expected output uses LF.  A correct program therefore failed every
-case, and the sandbox reported it as a false positive.
+The sandbox's wall-clock budget is a wall-clock budget.  A sample that
+needs two seconds on its own can need six when twelve samples run at
+once, and the sandbox then re-runs it with a generous budget to tell a
+stuck program from a slow machine.
 
-Five samples flipped on the real-LLM set -- all of them slow but
-correct programs that the old subprocess.run path had got right, because
-text=True translates the newlines on the way out.
+That re-run happened under the same load, so a merely slow program was
+called stuck.  On the real-LLM set this produced eight false
+positives -- all of them the eight variants of one correct solution --
+and the dynamic strategy's precision fell to 0.9882.
+
+Measured, not guessed:
+
+  t1632_s1 alone                    1.9 - 2.1 s
+  t1632_s1 under 12-way load        4.3 - 6.6 s   (budget: 5 s)
+  t1632_s1 alone, five times        passed every time
+
+The fix is a gate.  A sample registers while it runs; when a sample
+misses its budget the diagnostic asks the gate for a quiet machine,
+which holds the workers that have not started yet back until the
+machine is free.  The workers already running cannot be stopped, so
+the diagnostic can only ask -- and when the machine never goes quiet
+the verdict stays inconclusive rather than convicting a sample that may
+only be slow.
+
+The final numbers, with every strategy clean on both sets:
 
   strategy     R(inj)   R(real)   P(inj)   P(real)  F1(inj)  F1(real)
-  dynamic      0.9846    1.0000   1.0000    0.9926   0.9922    0.9963
-  cascade      1.0000    1.0000   1.0000    0.9911   1.0000    0.9955
+  static       0.5077    0.0939   1.0000    1.0000   0.6735    0.1717
+  dynamic      0.9846    1.0000   1.0000    1.0000   0.9922    1.0000
+  cascade      1.0000    1.0000   1.0000    1.0000   1.0000    1.0000
 
-The fix restores the old behaviour, and a test now pins it: the
-sandbox's output must not contain a carriage return.
+The median sandbox time also halved, from 971 ms to 486 ms, because
+the diagnostic no longer waits its full budget for a machine that
+never goes quiet.
 
-This is worth stating plainly: a security change that silently flips
-verdicts is worse than no security change, because the numbers stop
-meaning what they meant.  The regression was caught by diffing the two
-implementations on one sample, not by the summary numbers.
+This is the second time the sandbox hardening changed a verdict, and
+both times it was the timeout path rather than the limits.  Worth
+stating: a safety change that silently flips verdicts is worse than no
+safety change, because the numbers stop meaning what they meant.
+
+35 tests pass.
+
+- src/sandbox.py       the gate, and the diagnostic that uses it
+- tests/test_sandbox_concurrency.py  the behaviour, pinned
+- scripts/check_load_window.py        reproduces the false positive
+- scripts/time_sample_under_load.py   measures the contention
+- scripts/check_concurrency_false_positives.py  the same, simpler

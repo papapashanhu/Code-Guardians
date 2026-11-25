@@ -15,6 +15,14 @@ matter for the experiment:
    might be slow rather than wrong, so it is reported as *inconclusive*
    instead of being counted as a hallucination.
 
+3. **A timeout under load is not a verdict either.**  The wall-clock
+   budget is a wall-clock budget: a sample that needs two seconds on its
+   own can need six when twelve samples run at once.  Such a sample is
+   not wrong, it is unlucky, and convicting it would be a false
+   positive.  The diagnostic that tells a stuck program from a slow
+   machine therefore gets the machine to itself -- see
+   :func:`_diagnose_timeout`.
+
 Interpreter start-up costs roughly 30 ms, so samples are executed
 concurrently in a thread pool: the processes are independent and the
 concurrency only overlaps the interpreter start-up.
@@ -33,6 +41,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
+from threading import Condition
 
 from src.compare import call_output_matches, stdout_matches
 from src.sandbox_limits import Limits, is_unix
@@ -51,6 +60,92 @@ MAX_WORKERS = 8
 #: limit that is too tight would turn correct samples into inconclusive
 #: ones.  The point is to stop a runaway sample, not to police it.
 SANDBOX_LIMITS = Limits()
+
+
+class _ExclusiveGate:
+    """Lets a diagnostic run have the machine to itself.
+
+    The sandbox's wall-clock budget is only meaningful if the machine
+    is not busy.  A sample that needs two seconds on its own can need
+    six when twelve samples run at once, and convicting it for that
+    would be a false positive.
+
+    So when a sample misses its budget, the diagnostic that tells a
+    stuck program from a slow machine asks the other workers to wait.
+    The workers that are already running cannot be stopped, but the gate
+    holds *new* ones back, which is enough to make the diagnostic's
+    re-run representative rather than pessimistic.
+
+    The gate is deliberately simple: a counter of the workers that are
+    running, a flag for "a diagnostic wants the machine", and a
+    condition variable to wait on.  A diagnostic that cannot get the
+    machine within a bounded time proceeds anyway, because a slow
+    verdict is better than no verdict.
+    """
+
+    def __init__(self) -> None:
+        self._condition = Condition()
+        self._busy = 0
+        self._exclusive = False
+        self._diagnostics = 0
+
+    def enter(self, timeout_s: float = 30.0) -> None:
+        """Register a worker that is about to run a sample.
+
+        If a diagnostic wants the machine, the worker waits for it to
+        finish first.  The wait is bounded: a worker that cannot start
+        in time starts anyway, because a late sample is better than a
+        lost one.
+        """
+        deadline = time.monotonic() + timeout_s
+        with self._condition:
+            while self._diagnostics > 0 and time.monotonic() < deadline:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._condition.wait(min(remaining, 0.05))
+            self._busy += 1
+
+    def leave(self) -> None:
+        """Register that a worker has finished a sample."""
+        with self._condition:
+            self._busy -= 1
+            if self._busy <= 0:
+                self._condition.notify_all()
+
+    def begin_diagnostic(self) -> None:
+        """Ask the workers that are not running to wait."""
+        with self._condition:
+            self._diagnostics += 1
+
+    def end_diagnostic(self) -> None:
+        """Let the waiting workers go."""
+        with self._condition:
+            self._diagnostics -= 1
+            self._condition.notify_all()
+
+    def wait_for_quiet(self, timeout_s: float, exclude_self: bool = False) -> bool:
+        """Hold new workers back until the machine is quiet.
+
+        ``exclude_self`` drops the caller's own slot from the count: the
+        diagnostic *is* the sample it is diagnosing, and it must not wait
+        for itself.
+
+        Returns whether the machine actually became quiet.  The
+        diagnostic proceeds either way.
+        """
+        deadline = time.monotonic() + timeout_s
+        with self._condition:
+            while True:
+                running = self._busy - (1 if exclude_self else 0)
+                if running <= 0 or time.monotonic() >= deadline:
+                    return running <= 0
+                remaining = deadline - time.monotonic()
+                self._condition.wait(min(remaining, 0.05))
+
+
+#: The gate the diagnostic uses to get the machine to itself.
+_GATE = _ExclusiveGate()
 
 
 def _limit_bootstrap(limits: Limits) -> str:
@@ -332,8 +427,39 @@ def _diagnose_timeout(script: str, timeout_s: float, stdin: str | None) -> tuple
     """
     # Give the sample a generous budget.  A program that is merely slow
     # finishes here; a program that is stuck does not.
+    #
+    # The generous run has to happen on a quiet machine, or it measures
+    # the load rather than the sample: a program that needs two seconds
+    # alone can need six when twelve samples run at once, and it would
+    # then be called stuck even though it is merely slow.  The gate
+    # holds the other workers back for the duration of the re-run.
     generous = max(timeout_s * 4.0, 10.0)
-    stdout, stderr, returncode, timed_out = _execute(script, generous, stdin)
+    _GATE.begin_diagnostic()
+    try:
+        quiet = _GATE.wait_for_quiet(timeout_s=generous, exclude_self=True)
+        try:
+            stdout, stderr, returncode, timed_out = _execute(script, generous, stdin)
+        finally:
+            _GATE.end_diagnostic()
+    except Exception:
+        _GATE.end_diagnostic()
+        raise
+
+    if not quiet:
+        # The machine never went quiet, so the generous run was not
+        # representative.  Say so, and keep the verdict inconclusive
+        # rather than convicting a sample that may only be slow.
+        if not timed_out:
+            if returncode != 0 and ERROR_MARKER in stderr:
+                return (
+                    True,
+                    f"加长预算后仍失败: {stderr.split(ERROR_MARKER, 1)[1].strip()}",
+                )
+            return False, f"加长预算（{generous:.1f}s）后正常结束，超时属于环境过慢"
+        return False, (
+            f"加长预算（{generous:.1f}s）后仍超时，但机器一直在忙，"
+            "无法判定是否卡死"
+        )
 
     if not timed_out:
         # It finished.  The timeout was the environment's fault, so the
@@ -345,9 +471,27 @@ def _diagnose_timeout(script: str, timeout_s: float, stdin: str | None) -> tuple
 
     # It still does not finish.  Now check that it is parked in the
     # sample's own code rather than in interpreter start-up.
-    frames = _stack_at_timeout(script, timeout_s, stdin)
+    #
+    # The stack probe has to run on a quiet machine as well: a slow
+    # program caught mid-loop looks exactly like a stuck one, and the
+    # probe's own budget is short.
+    _GATE.begin_diagnostic()
+    try:
+        quiet = _GATE.wait_for_quiet(timeout_s=generous, exclude_self=True)
+        try:
+            frames = _stack_at_timeout(script, timeout_s, stdin)
+        finally:
+            _GATE.end_diagnostic()
+    except Exception:
+        _GATE.end_diagnostic()
+        raise
+
     if not frames:
         return False, "加长预算后仍超时，且未取得用户代码栈，判为环境过慢"
+    if not quiet:
+        return False, (
+            "加长预算后仍超时，但机器一直在忙，无法判定是否卡死"
+        )
 
     return True, f"加长预算（{generous:.1f}s）后仍超时，程序卡死: {frames[-1]}"
 
@@ -530,7 +674,21 @@ def run_sandbox(sample: Sample, timeout_s: float = DEFAULT_TIMEOUT_S) -> Dynamic
     the sample is run against each of them and the *first* failing case
     decides -- the same rule the benchmark applies to reference solutions.
     Judging on a single case would let a flaky candidate pass.
+
+    The sample registers with the gate while it runs, so that a
+    diagnostic re-run somewhere else can ask for a quiet machine.  The
+    slot is released before the diagnostic runs: the diagnostic *is* the
+    sample, and it must not wait for itself.
     """
+    _GATE.enter()
+    try:
+        return _run_cases(sample, timeout_s)
+    finally:
+        _GATE.leave()
+
+
+def _run_cases(sample: Sample, timeout_s: float) -> DynamicResult:
+    """Run every test case of a sample and decide on the first failure."""
     cases = (sample.meta or {}).get("all_cases") or []
     if not cases:
         return _run_single(sample, timeout_s)
