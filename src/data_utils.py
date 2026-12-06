@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Iterable
 
 from src.schema import Sample
+from src.text_safety import clean_value
 
 ROOT = Path(__file__).resolve().parents[1]
 GOLDEN_PATH = ROOT / "data" / "golden" / "samples.jsonl"
@@ -19,7 +20,11 @@ def load_jsonl(path: Path) -> list[Sample]:
             line = line.strip()
             if not line:
                 continue
-            samples.append(Sample.from_dict(json.loads(line)))
+            # Strip invisible/bidi control characters on load.  A dataset
+            # that still carries them (e.g. one built before this was
+            # added) must not poison an agent conversation.
+            record = clean_value(json.loads(line))
+            samples.append(Sample.from_dict(record))
     return samples
 
 

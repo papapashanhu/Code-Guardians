@@ -1417,10 +1417,78 @@ third_party/CodeHalu/            # 第三方 benchmark
     所以 `low` 取任何值行为都一样，**`high`/`low` 联合扫描没有信号可扫**。
     见 5.11c。
 
+13. **数据集里不能有不可见字符，否则整个会话会瘫掉。**
+    上游 CodeHalu 的 benchmark 本身就带这些字符（见 5.15）：
+    题面里有零宽空格（U+200B），模型写的解的日期注释里有从右至左标记（U+200F）。
+    它们对 Python 无害，但**只要有一段这样的代码被读进对话**，
+    之后**每一次**请求都会被后端拒绝（`Malformed bidi request payload`），
+    而且对话不会自己恢复。
+    现在由 `src/text_safety.py` 在数据管线的入口处清除，
+    `src/data_utils.py::load_jsonl()` 也会兜底清洗。
+    体检：`pytest tests/test_text_safety.py`、`python scripts/check_payload_safe.py`。
+
+---
+
+## 5.15 ⚠️ 不可见字符会让整个会话瘫掉（本次会话新增）
+
+**现象**：会话进行到一半开始反复报
+`Bad Request -- Malformed bidi request payload`，
+且**每次后续请求都一样**，重试无效。
+
+**根因**：请求载荷里出现了**双向控制字符**。
+上游 CodeHalu 的 benchmark 自带这些字符：
+
+| 字符 | 名称 | 位置 | 数量 |
+|---|---|---|---|
+| U+200B | 零宽空格 ZWSP | `logic_deviation.json` 的 `question` 字段 | 117 |
+| U+200F | 从右至左标记 RLM | `structural_access_hallucination.json` 的候选解日期注释 | 2 |
+
+具体长这样（`t1473_s12` 的 docstring）：
+
+```python
+'''Created on ٢٧\u200f/١١\u200f/٢٠١٤'''
+```
+
+**为什么整个会话瘫掉**：这类字符一旦被读进对话，
+就会**在每一次后续请求里被重放**，所以不是"这一条消息坏了"，
+而是"这个 chat 再也发不出去了"。
+
+**修法**（`src/text_safety.py`，新增）：
+
+1. **在数据管线入口清除**——`scripts/prepare_realllm_dataset.py` 读 benchmark 时
+   清洗 `solutions` / `question` / `input` / `output`；
+2. **在加载时兜底**——`src/data_utils.py::load_jsonl()` 清洗每条记录，
+   这样历史数据集也不会中招；
+3. **提供修复工具**——`scripts/sanitize_dataset.py` 流式重写已有数据集
+   （先写临时文件再替换，不会截断原文件）。
+
+**清除范围**：所有双向控制符（U+202A–U+202E、U+2066–U+2069、U+200E/U+200F、U+061C）
++ 不可见格式符（U+200B/U+200C/U+200D/U+FEFF）+ C0/C1 控制符。
+**普通非 ASCII 文本保留**（阿拉伯数字、希腊字母、CJK 都是合法内容）。
+
+**影响评估：零**。清洗前后标签分布逐项一致：
+
+| | 清洗前 | 清洗后 |
+|---|---|---|
+| 正确 | 3787 | 3787 |
+| 幻觉 | 671 | 671 |
+| `logic_deviation` | 516 | 516 |
+| 无分类（SyntaxError） | 61 | 61 |
+
+唯一受影响的样本 `t1473_s12` 的 RLM 在 docstring 注释里，
+对执行结果没有任何影响，标签仍由执行判定（`label_source=execution`）。
+
+**教训**：
+> **诊断脚本本身可能携带致病字符。**
+> 本次最早的一版扫描脚本把双向字符**字面量**写进了正则表达式，
+> 于是脚本自己就污染了 payload——扫描器成了传播者。
+> 所以这类脚本必须用 `\uXXXX` 转义写法，不能直接嵌字符。
+> 同理，**断言失败信息不能打印原始代码**，否则失败信息本身就是毒药
+> （本次 pytest 的失败输出把含 RLM 的原文打进了对话，当场又崩一次）。
+
 ---
 
 ## 10. 改动文件清单（本次会话）
-
 | 文件 | 状态 | 说明 |
 |---|---|---|
 ## 10. 改动文件清单

@@ -40,6 +40,7 @@ sys.path.insert(0, str(ROOT))
 from src.codehalu_labels import canonical_type  # noqa: E402
 from src.data_utils import PROCESSED_DIR  # noqa: E402
 from src.schema import Sample  # noqa: E402
+from src.text_safety import clean_value, strip_invisible  # noqa: E402
 
 BENCHMARKS = ROOT / "third_party" / "CodeHalu" / "benchmarks"
 
@@ -49,17 +50,24 @@ def parse_solutions(raw: object) -> list[str]:
 
     Rows store ``solutions`` either as a JSON-encoded list of strings or
     (rarely) as one bare code string.
+
+    The benchmark's model-written solutions occasionally contain invisible
+    Unicode characters -- right-to-left marks inside date comments, for
+    instance.  They are stripped here: they mean nothing to Python, but a
+    single one of them makes every subsequent model request in the session
+    fail with "Malformed bidi request payload" once the code is read into
+    an agent conversation.
     """
     if isinstance(raw, list):
-        return [str(item) for item in raw]
+        return [strip_invisible(str(item)) for item in raw]
     if isinstance(raw, str):
         text = raw.strip()
         if text.startswith("["):
             try:
-                return [str(item) for item in json.loads(text)]
+                return [strip_invisible(str(item)) for item in json.loads(text)]
             except json.JSONDecodeError:
                 pass
-        return [raw]
+        return [strip_invisible(raw)]
     return []
 
 
@@ -71,7 +79,7 @@ def parse_input(raw: object) -> str:
         if not raw:
             return ""
         raw = raw[0]
-    text = str(raw)
+    text = strip_invisible(str(raw))
     if not text.endswith("\n"):
         text += "\n"
     return text
@@ -81,7 +89,7 @@ def parse_expected(raw: object) -> str | None:
     """Normalise the ``output`` field into the expected stdout."""
     if raw is None:
         return None
-    text = str(raw)
+    text = strip_invisible(str(raw))
     if not text:
         return None
     if not text.endswith("\n"):
@@ -90,13 +98,18 @@ def parse_expected(raw: object) -> str | None:
 
 
 def collect_rows() -> list[dict]:
-    """Read every benchmark file into one flat list of rows."""
+    """Read every benchmark file into one flat list of rows.
+
+    The benchmark's problem statements contain zero-width spaces, so the
+    rows are cleaned on the way in; see ``src/text_safety.py``.
+    """
     rows: list[dict] = []
     for path in sorted(BENCHMARKS.glob("*.json")):
         data = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(data, list):
             continue
         for row in data:
+            row = clean_value(row)
             row["_source_file"] = path.name
             rows.append(row)
     return rows
