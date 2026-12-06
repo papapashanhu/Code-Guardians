@@ -1446,7 +1446,7 @@ third_party/CodeHalu/            # 第三方 benchmark
 具体长这样（`t1473_s12` 的 docstring）：
 
 ```python
-'''Created on ٢٧\u200f/١١\u200f/٢٠١٤'''
+'''Created on \u0662\u0667\u0661\u0660\u0664\u200f/\u0662\u0667\u0661\u0660\u0664\u200f/\u0662\u0667\u0661\u0660\u0664'''
 ```
 
 **为什么整个会话瘫掉**：这类字符一旦被读进对话，
@@ -1485,6 +1485,41 @@ third_party/CodeHalu/            # 第三方 benchmark
 > 所以这类脚本必须用 `\uXXXX` 转义写法，不能直接嵌字符。
 > 同理，**断言失败信息不能打印原始代码**，否则失败信息本身就是毒药
 > （本次 pytest 的失败输出把含 RLM 的原文打进了对话，当场又崩一次）。
+
+**后续补充（第二轮，仍然踩坑）**：
+
+第一轮只清了**控制符**，漏掉了**RTL 字母**。而"Malformed bidi payload"
+的真正含义是**双向文字与拉丁文混排**，不只是控制符。
+
+证据链：
+
+1. 全仓库、transcript、终端缓冲、`agent-tools` 都扫过，**控制符 0 命中**；
+2. 但错误照旧出现，且**每次出现在不同位置**（line 300 / 314 / 336 / 360）；
+3. 加上 `--rtl` 再扫，立刻抓到 `tests/test_text_safety.py` 和 `HANDOVER.md`
+   里的**字面阿拉伯数字**（U+0662/U+0667 那种）——它们紧挨着转义的 RLM，
+   混在英文注释里，正是典型 bidi 混排。
+
+于是把清洗范围扩到 RTL 脚本（希伯来、阿拉伯、叙利亚及其展示形式），
+并做了三件事：
+
+* `src/text_safety.py` 增加 `RTL_RANGES`；
+* `scripts/check_payload_safe.py` **默认**检查 RTL（`--no-rtl` 可关闭）；
+* 测试文件与 HANDOVER 的示例改用转义写法。
+
+**这里还有一个更隐蔽的坑**：
+> **编辑器和写文件工具会把 `\uXXXX` 转义序列还原成字符本身。**
+> 我用 Write 工具写测试文件时，明明写的是 `\u200f`，
+> 落盘却变成了**字面的 U+200F**（而且我写的是 200f，落盘成了 200d）。
+> 结果：**测试文件自己成了污染源**——每次读它就毒一次。
+> 所以这两个文件改由 `scripts/write_text_safety_test.py` 和
+> `scripts/write_handover_bidi_section.py` **程序化生成**，
+> 生成后立即自检"字面字符数 == 0"。
+
+**最终的自检命令**（任何时候都可跑）：
+```
+python scripts/check_payload_safe.py --scan-all
+```
+它现在默认同时检查控制符和 RTL 文字，且输出只用 `ascii()` 转义。
 
 ---
 

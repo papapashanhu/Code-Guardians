@@ -25,12 +25,24 @@ What gets stripped
 * The invisible formatting characters: U+200B (ZWSP), U+200C/U+200D
   (ZWNJ/ZWJ), U+FEFF (BOM/ZWNBSP).
 * C0/C1 control characters other than tab, newline and carriage return.
+* The right-to-left scripts (Hebrew, Arabic, Syriac and their presentation
+  forms).  These are letters rather than controls, but a payload that mixes
+  them with Latin text is what "malformed bidi payload" refers to, and the
+  benchmark's model-written solutions do contain an Arabic-digit date
+  comment.
 
 What is deliberately *not* stripped
 ----------------------------------
-Ordinary non-ASCII text (Arabic digits, Greek letters, CJK, box drawing)
-is legitimate content and must survive untouched.  Only characters that are
-invisible or that reorder the display of surrounding text qualify.
+Ordinary non-ASCII text (Greek letters, CJK, box drawing) is legitimate
+content and must survive untouched.  Only characters that are invisible or
+that reorder the display of surrounding text qualify.
+
+The one exception is the right-to-left scripts -- Hebrew, Arabic, Syriac
+and their presentation forms.  Those are ordinary letters, but the request
+backend rejects a payload that mixes them with Latin text, and the
+benchmark's model-written solutions do contain an Arabic-digit date
+comment.  A right-to-left letter standing next to Latin text is exactly
+what "malformed bidi payload" refers to, so the scripts go too.
 """
 from __future__ import annotations
 
@@ -70,6 +82,28 @@ INVISIBLE_FORMATS = frozenset(
 # plain-text data legitimately contain them.
 ALLOWED_CONTROLS = frozenset({0x09, 0x0A, 0x0D})
 
+# Strong right-to-left scripts.  These are ordinary letters rather than
+# controls, but a payload that mixes them with Latin text is exactly what
+# the backend means by "malformed bidi payload", and the benchmark's
+# model-written solutions do contain an Arabic-digit date comment.  They
+# are stripped for the same reason the controls are.
+RTL_RANGES = (
+    (0x0590, 0x05FF),  # Hebrew
+    (0x0600, 0x06FF),  # Arabic
+    (0x0700, 0x074F),  # Syriac
+    (0x0750, 0x077F),  # Arabic Supplement
+    (0x08A0, 0x08FF),  # Arabic Extended-A
+    (0xFB1D, 0xFDFF),  # Hebrew/Arabic Presentation Forms
+    (0xFE70, 0xFEFF),  # Arabic Presentation Forms-B
+    (0x10800, 0x10FFF),  # Ancient RTL scripts
+    (0x1E800, 0x1EFFF),  # Arabic Mathematical Alphabetic Symbols
+)
+
+
+def _is_rtl(ch: str) -> bool:
+    cp = ord(ch)
+    return any(low <= cp <= high for low, high in RTL_RANGES)
+
 
 def _is_strippable(ch: str) -> bool:
     cp = ord(ch)
@@ -77,6 +111,8 @@ def _is_strippable(ch: str) -> bool:
         return True
     if cp in ALLOWED_CONTROLS:
         return False
+    if _is_rtl(ch):
+        return True
     category = unicodedata.category(ch)
     if category == "Cc":  # C0 and C1 controls
         return True
@@ -88,11 +124,12 @@ def _is_strippable(ch: str) -> bool:
 
 
 def strip_invisible(text: str) -> str:
-    """Return ``text`` with every invisible or bidi control character removed.
+    """Return ``text`` with every invisible, bidi or right-to-left character removed.
 
-    Ordinary non-ASCII characters (Arabic digits, Greek letters, CJK) are
-    left untouched -- only characters that are invisible or that reorder
-    the display of the text around them are removed.
+    Ordinary non-ASCII characters (Greek letters, CJK, box drawing) are
+    left untouched -- only characters that are invisible, that reorder the
+    display of the text around them, or that belong to a right-to-left
+    script are removed.
     """
     if not text:
         return text

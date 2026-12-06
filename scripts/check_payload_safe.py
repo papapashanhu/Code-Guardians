@@ -117,7 +117,6 @@ def classify(ch: str, want_rtl: bool) -> str:
         return "rtl"
     return ""
 
-
 def scan_text(text: str, want_rtl: bool) -> Counter:
     hits: Counter = Counter()
     for ch in text:
@@ -156,7 +155,10 @@ def report(path: Path, want_rtl: bool) -> int:
 
 
 def strip_file(path: Path) -> int:
-    """Remove control characters from ``path``.  Returns the number removed."""
+    """Remove control and right-to-left characters from ``path``.
+
+    Returns the number of characters removed.
+    """
     raw = path.read_text(encoding="utf-8")
     cleaned = strip_invisible(raw)
     removed = len(raw) - len(cleaned)
@@ -195,7 +197,11 @@ def default_targets() -> list[Path]:
 def main() -> int:
     parser = argparse.ArgumentParser(description="payload safety checker")
     parser.add_argument("--scan-all", action="store_true", help="check every tracked text file")
-    parser.add_argument("--rtl", action="store_true", help="also flag right-to-left scripts")
+    parser.add_argument(
+        "--no-rtl",
+        action="store_true",
+        help="do not flag right-to-left scripts (they are flagged by default)",
+    )
     parser.add_argument("--strip", nargs="+", metavar="FILE", help="rewrite files in place")
     parser.add_argument("paths", nargs="*", help="files to check")
     args = parser.parse_args()
@@ -218,7 +224,7 @@ def main() -> int:
         if not path.is_file():
             continue
         try:
-            total += report(path, args.rtl)
+            total += report(path, not args.no_rtl)
         except Exception as exc:
             print(f"SKIP {path}: {exc}")
 
