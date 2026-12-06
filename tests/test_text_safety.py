@@ -157,8 +157,13 @@ def test_benchmark_file_contains_the_offending_characters():
 
     found = 0
     for path in sorted(bench.glob("*.json")):
-        raw = path.read_text(encoding="utf-8")
-        found += raw.count("\u200b") + raw.count("\u200f")
+        # Streamed in chunks: the benchmark files are hundreds of megabytes.
+        with path.open("r", encoding="utf-8") as handle:
+            while True:
+                chunk = handle.read(8 * 1024 * 1024)
+                if not chunk:
+                    break
+                found += chunk.count("\u200b") + chunk.count("\u200f")
     assert found > 0, "benchmark no longer contains control characters"
 
 
@@ -169,8 +174,13 @@ def test_real_dataset_is_clean():
     failed assertion would otherwise print the offending code -- including
     the control characters -- straight into the conversation, which is
     exactly what poisons the request payload in the first place.
+
+    The membership test uses ``str.translate`` with a translation table, so
+    the whole file is scanned in C rather than in a per-character Python
+    loop -- the dataset is 450 MB and the slow version took minutes.
     """
     targets = set(BIDI_CONTROLS) | {0x200B, 0x200C, 0x200D, 0xFEFF}
+    table = {cp: None for cp in targets}
 
     for name in ("realllm_labeled.jsonl", "realllm_candidates.jsonl"):
         path = ROOT / "data" / "processed" / name
@@ -178,8 +188,9 @@ def test_real_dataset_is_clean():
             continue
         with path.open("r", encoding="utf-8") as handle:
             for lineno, line in enumerate(handle, 1):
-                offenders = sorted({ord(ch) for ch in line if ord(ch) in targets})
-                assert not offenders, (
-                    f"{name} line {lineno} still contains control "
-                    f"characters U+{offenders[0]:04X}"
+                # translate() returns the text with the table's
+                # characters removed, so compare the lengths rather
+                # than testing the result for emptiness.
+                assert len(line.translate(table)) == len(line), (
+                    f"{name} line {lineno} still contains control characters"
                 )
