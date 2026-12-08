@@ -40,7 +40,14 @@ CASES = ROOT / "data" / "processed" / "realllm_candidates_cases.json"
 
 
 def _probe(sample: Sample, stdin: str, expected: str) -> Sample:
+    """Bind a candidate to one case.
+
+    ``all_cases`` is dropped on purpose: the sandbox runs *every* case it
+    finds there and decides on the first failure, so leaving it in would
+    replay the label's own cases and make the measurement a no-op.
+    """
     meta = dict(sample.meta or {})
+    meta.pop("all_cases", None)
     meta["wrap_stdio"] = "auto"
     return Sample(
         id=sample.id,

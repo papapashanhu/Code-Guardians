@@ -41,6 +41,10 @@ def judge(sample: Sample, cases: list, timeout_s: float) -> tuple[str, str | Non
     """Judge a candidate against the given cases; the first failure decides."""
     for stdin, expected in cases:
         meta = dict(sample.meta or {})
+        # Drop the label's own case list: the sandbox would otherwise run
+        # *those* cases and decide on the first failure, which makes the
+        # measurement a no-op -- it would just reproduce the label.
+        meta.pop("all_cases", None)
         meta["wrap_stdio"] = "auto"
         probe = Sample(
             id=sample.id,

@@ -1865,14 +1865,122 @@ python -m pytest tests/ -q
 
 ### 12.4 实测结果
 
-（待填：改造完成后把数据写在这里）
+数据��：`data/processed/realllm_subset.jsonl`（800 条分层抽样，
+120 条幻觉，幻觉率 15.0%，全部为真实 LLM 生成的候选代码）。
+脚本：`scripts/evaluate_cascade_v2.py`。
 
-| 策略 | Precision | Recall | F1 | 沙箱调用率 | 平均用例数 |
-|---|---|---|---|---|---|
-| 静态 | | | | | |
-| 动态（基线） | | | | | |
-| 级联 v1（第 11 节） | | | | | |
-| **级联 v2（改造后）** | | | | | |
+| 策略 | Precision | Recall | F1 | 沙箱调用率 | 平均用例数 | 无法判定 |
+|---|---|---|---|---|---|---|
+| 静态 | 1.0000 | 0.1500 | 0.2609 | 0.0000 | 0.00 | 0 |
+| 动态（基线） | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 2.67 | 12 |
+| 级联 v1（第 11 节） | 1.0000 | 1.0000 | 1.0000 | 0.9712 | 2.60 | 5 |
+| **级联 v2（改造后）** | **1.0000** | **1.0000** | **1.0000** | 0.9775 | 2.62 | **0** |
+
+**结论要诚实地说清楚**：在这个数据集上，v2 的 P/R/F1 与纯动态**完全
+持平**，没有超过。级联真正买到的是另外两样东西：
+
+1. **无法判定数从 12 降到 0。** 纯动态有 12 条因为超时被判为
+   `undetermined`；v2 的批量执行给慢样本留足了时间，12 条全部得到了
+   明确判决。这是级联唯一的**严格增益**，而且是可测量的。
+2. **沙箱调用率略降**（0.9775 vs 1.0000），18 条样本被静态层直接定罪，
+   没有进入沙箱。
+
+**必须记下来的反直觉结论**：v1 和 v2 都**没有**提高召回，因为召回
+已经在天花板上了——见 12.5 节，标签本身就没有召回空间。
+
+### 12.5 一个被推翻的假设（重要）
+
+改造中途出现过一个错误结论，值得完整记录，因为它直接决定了最终的
+设计。
+
+**当时的假设**：「打乱用例顺序后，52/52 个缺陷都在第 0 个用例失败，
+所以 1 个用例就足够，用例数不是有意义的旋钮。」据此把
+`BASE_CASES` 从 3 改成 1。
+
+**为什么这个推断是错的**：打乱顺序回答的是「缺陷是否绑定在某个特定
+用例上」——答案是**否**，所以打乱后失败更靠前。它**不**回答
+「预算够不够」。这是两个不同的问题。
+
+**原始顺序下的实测**（`scripts/diagnose_budget_gap.py`，800 条样本，
+120 个缺陷）：
+
+```
+position of the first failure in the ORIGINAL order:
+  case  0: 111
+  case  1:   7
+  case  2:   2
+
+how many defects a budget of k cases would MISS:
+  budget  1: misses   9 (0.075)
+  budget  2: misses   2 (0.017)
+  budget  3: misses   0 (0.000)
+```
+
+**结论：3 个用例是必需的。** 1 个用例漏 7.5% 的缺陷，2 个漏 1.7%，
+3 个才不漏。`BASE_CASES` 被改回 3，`SUSPICIOUS_CASES` 设为 6。
+
+配套的第二个测量（`scripts/relabel_with_more_cases.py`）：把 680 条
+「正确」样本用最多 30 个用例重新判定，**0 条翻转**。两个测量合起来
+说明：标签已在天花板，用例数向下裁剪会直接掉召回，向上扩展没有
+收益。
+
+**所以真正可优化的轴不是用例数，是进程数**——见 12.6 节。
+
+### 12.6 批量执行器（v2 的真正成本优化）
+
+用例数被测量锁死在 3 之后，成本只能从别处省。
+
+**成本结构**（实测）：
+
+| 项 | 耗时 | 占比 |
+|---|---|---|
+| 一次执行的总时间 | 54.6 ms | 100% |
+| 其中解释器启动 | 33.2 ms | **61%** |
+| 候选代码本身 | ~21 ms | 39% |
+
+原来的沙箱**每个用例起一个独立进程**，所以 3 个用例 = 3 次解释器启动
+= 99 ms 的纯开销。
+
+**方案**：把一个样本的所有用例放进**一个进程**跑，判��不变。
+
+实现见 `src/batch_runner.py`。三个关键设计：
+
+1. **文件描述符重定向**。用例的输入输出走**真正的 fd 0/1**，
+   不是只重定向 `sys.stdin`/`sys.stdout`。因为候选代码可能用
+   `open(0).read()` 直接读描述符 0——第一版只重定向 `sys.stdin`，
+   导致 3 条正确样本被误判为 `exception`（**假阳性**）。
+   `sys.__stdout__` 也必须跟着重定向：候选代码常用
+   `atexit` 处理器把缓冲的输出冲刷到 `sys.__stdout__`。
+2. **每个用例的 atexit 处理器要在用例结束时立即执行**，否则输出会
+   被算到下一个用例头上，或者丢失。
+3. **看门狗线程**。批次内某个用例死循环时，父进程无法只杀它而不影响
+   其余用例，所以子进程自己计时；超时的用例回退到逐进程路径重跑。
+
+**验证**（`scripts/verify_batch_runner.py`，200 条样本）：
+
+```
+verdict agreement: 200/200 (1.0000)
+```
+
+**加速**：3 个用例的样本，从 ~514 ms 降到 ~171 ms。
+
+### 12.7 v2 的实现清单
+
+| 文件 | 状态 | 说明 |
+|---|---|---|
+| `src/consistency.py` | 新增 | 第 2 层一致性自检，**只路由、绝不定罪** |
+| `src/graded.py` | 新增 | 第 3/4 层：分级预算 + 统计判决；含 `undetermined` 状态 |
+| `src/cascade_v2.py` | 新增 | 四层级联装配 |
+| `src/batch_runner.py` | 新增 | 单进程多用例执行器（v2 的成本优化） |
+| `tests/test_graded.py` | 新增 | 预算规划与判决逻辑的回归测试 |
+| `tests/test_batch_runner.py` | 新增 | 批量执行器与逐进程路径的一致性测试（含 2 个假阳性回归测试） |
+| `scripts/diagnose_budget_gap.py` | 新增 | **原始顺序**下的失败深度测量（推翻 12.5 的错误结论） |
+| `scripts/measure_shuffled_failure_depth.py` | 新增 | 打乱顺序的失败深度测量 |
+| `scripts/relabel_with_more_cases.py` | 新增 | 用 30 个用例重新判定「正确」样本 |
+| `scripts/verify_batch_runner.py` | 新增 | 批量 vs 逐进程的判定一致性 + 加速比 |
+| `scripts/evaluate_cascade_v2.py` | 新增 | 四策略并排评测 |
+| `scripts/find_cascade_v2_disagreements.py` | 新增 | 定位与标签不一致的样本 |
+| `scripts/make_subset.py` | 新增 | 800 条分层抽样子集，避开 372 MB 全量文件的 I/O 瓶颈 |
 
 ---
 
@@ -1937,3 +2045,26 @@ python -m pytest tests/ -q
 | `experiments/run_budget_sweep.py` | 旧的时间预算网格（timeout 维度）；新扫描在 `run_budget_frontier.py` |
 | `src/metrics.py` | 只有总体 P/R/F1；按类型分解做在 `runner.py` 里了 |
 | 沙箱资源限制 | 跨平台方案待做（P2-1） |
+
+### 会话 C：级联 v2 改造（详见第 12 节）
+
+| 文件 | 状态 | 说明 |
+|---|---|---|
+| `src/consistency.py` | **新增** | 第 2 层一致性自检，只路由绝不定罪 |
+| `src/graded.py` | **新增** | 第 3/4 层：分级预算 + 统计判决 |
+| `src/cascade_v2.py` | **新增** | 四层级联装配 |
+| `src/batch_runner.py` | **新增** | 单进程多用例执行器 |
+| `tests/test_graded.py` | **新增** | 预算与判决回归测试（10 条） |
+| `tests/test_batch_runner.py` | **新增** | 批量执行器回归测试（8 条，含 2 个假阳性回归） |
+| `scripts/diagnose_budget_gap.py` | **新增** | 原始顺序下的失败深度测量 |
+| `scripts/measure_shuffled_failure_depth.py` | **新增** | 打乱顺序的失败深度测量 |
+| `scripts/relabel_with_more_cases.py` | **新增** | 30 用例重判定（0 翻转） |
+| `scripts/verify_batch_runner.py` | **新增** | 批量 vs 逐进程一致性（200/200） |
+| `scripts/evaluate_cascade_v2.py` | **新增** | 四策略并排评测 |
+| `scripts/find_cascade_v2_disagreements.py` | **新增** | 定位与标签不一致的样本 |
+| `scripts/make_subset.py` | **新增** | 800 条分层抽样子集 |
+| `scripts/profile_batch_cost.py` | **新增** | 批量与逐进程的成本分解 |
+| `scripts/inspect_disagreement.py` | **新增** | 逐用例打印差异来源 |
+| `scripts/debug_batch.py` | **新增** | 批量执行器的完成率与回退计数 |
+| `scripts/check_timeout_kills.py` | **新增** | 验证超时确实杀掉子进程 |
+| `HANDOVER.md` | 修改 | 补全第 12.4-12.7 节 |
