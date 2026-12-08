@@ -2,28 +2,37 @@
 
 What the measurements say
 -------------------------
-Two experiments on the real-LLM data settled the design:
+Two experiments on the real-LLM data settled the design -- and the
+second one **falsified** the first:
 
-* **A budget of one case catches every defect.**  Every candidate that
-  fails at all fails on the *first* case -- and it still does so when the
-  cases are shuffled, so this is a property of the defect and not of the
-  benchmark's case order.  The three-case budget the labeller used is
-  three times more than needed.
+* **A budget of one case is not enough.**  On the 800 real-LLM
+  samples 111 of the 120 defects fail on the first case, but 7 fail
+  only on the second and 2 only on the third.  A one-case budget
+  therefore misses 7.5% of the defects, a two-case budget misses
+  1.7%, and a three-case budget misses none.  Three cases are
+  necessary, and more than three buys nothing.
 * **The labels are already at the ceiling.**  Re-judging the "correct"
   samples with up to thirty cases instead of three flipped 0 of 680.
   There is no recall headroom on this dataset.
+* **The routing tier cannot predict which case fails.**  The tier
+  looks for the shapes a logic deviation tends to take, and it was
+  measured against exactly that question: 8 of the 9 late failures
+  trigger no rule at all, and among the samples that do trigger one
+  only 1.1% are late failures.  A budget that spends more only when
+  the routing tier fires would spend it on the wrong samples.  See
+  HANDOVER section 13.2.
 
 Together these say something uncomfortable: on this benchmark the
-number of test cases is *not* a useful axis, because a single case
-already decides every candidate.  What *is* worth optimising is the
-number of **executions that produce no verdict** -- the candidates that
-pass the first case and are then run again against a second and a third.
+number of test cases is *not* a useful axis, because *which* cases to
+run cannot be decided in advance -- only *how many* are needed can be
+decided, and that is always all of them.  A candidate that passed
+the first case cannot be cleared, because the measurement says a
+defect may only show up on the second.
 
-So the tier is built the other way round: run one case, and only spend
-more when there is a reason to -- the routing tier flagged the sample,
-or the first case was *inconclusive* (the harness could not tell).  A
-candidate that passed the first case is cleared, because the
-measurement says a defect would have shown up there.
+What is worth optimising is the **cost** of the run, not its extent:
+the cases of a sample are executed in one process
+(:mod:`src.batch_runner`), so the interpreter start-up is paid once
+rather than once per case.
 
 Why a statistical verdict anyway
 ---------------------------------

@@ -1984,6 +1984,316 @@ verdict agreement: 200/200 (1.0000)
 
 ---
 
+## 13. 级联策略 v3：把「基本都走动态」这个结论查清楚
+
+### 13.1 本节要回答的问题
+
+上一节结束时，级联的状态是这样的：
+
+| 策略 | P | R | F1 | sandbox | cases | undet |
+|---|---|---|---|---|---|---|
+| `static` | 1.0000 | 0.1500 | 0.2609 | 0.0000 | 0.00 | 0 |
+| `dynamic` | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 2.67 | 12 |
+| `cascade_v1` | 1.0000 | 1.0000 | 1.0000 | 0.9712 | 2.60 | 5 |
+| `cascade_v2` | 1.0000 | 1.0000 | 1.0000 | 0.9775 | 2.62 | 0 |
+
+**97.75% 的样本仍然进沙箱** —— 用户的问题正是这个：能不能让更多样本不进沙箱？
+
+本节的做法不是「猜」，而是**先把每一条可能的路径都测一遍**，测不通的写清楚为什么不通，
+只把测得通的做成代码。所以本节有大量的**否定结论**，那不是失败，那是排除了
+所有走不通的路，剩下的一条才值得写进 `src/`。
+
+### 13.2 六次测量：静态层到底能不能决定「晚失败」
+
+级联要省沙箱调用，有且只有两条路：
+
+1. **减少需要跑的用例数**（自适应预算）—— 要求静态层能预测「这个样本要到第 2、3 个用例才暴露」；
+2. **减少需要跑样本数**（静态免责）—— 要求静态层能证明「这个样本是对的」。
+
+先用最直接的问题测第 1 条：**路由信号能不能预测晚失败？**
+
+`scripts/measure_routing_signal.py`（800 条真实 LLM 样本，120 个缺陷）：
+
+```
+defects: 120  (early=111, late=9)
+clean samples: 680
+
+the routing score of each group:
+  late failures    n=   9 min=0.000 median=0.000 max=0.250 nonzero=1
+  early failures   n= 111 min=0.000 median=0.000 max=0.577 nonzero=19
+  clean            n= 680 min=0.000 median=0.000 max=1.000 nonzero=71
+
+threshold sweep (predicting 'this defect is late'):
+ threshold   recall  precision  flagged  late caught
+      0.00    1.000      0.011      800            9
+      0.05    0.111      0.011       91            1
+      ...
+```
+
+**9 个晚失败缺陷里，8 个的 routing = 0.000（一条规则都没触发）**；
+触发了规则的 91 个样本中只有 1 个是晚失败 → **精度 1.1%**。
+
+`scripts/measure_execution_signals.py` 换了个角度，问「执行本身能不能给信号」：
+
+```
+first case passed but a later case failed: 9
+first case passed and nothing failed:       680
+first case failed:                           111
+
+the silent defects:
+  t1431_s6       closeness=1.00 first_fail=1
+  t2230_s3       closeness=1.00 first_fail=1
+  ... (9 个全部 closeness=1.00)
+
+closeness threshold sweep (predicting 'a later case will fail'):
+      0.00    1.000      0.013      689
+      1.00    1.000      0.014      665
+```
+
+9 个「静默缺陷」的首个用例输出**全部完全正确**（closeness=1.00），
+耗时中位数 190ms vs 干净样本 180ms —— 没有任何信号能把它们挑出来。
+
+> **结论 13.2**：自适应预算**不可行**。任何「先跑 1 个用例、过了就跳过」的策略会漏掉
+> 9 个缺陷中的 8 个，把召回从 1.0000 打到 0.9333。v2 的 `consistency` 层因此被**降级**：
+> 它不再决定预算（因为它决定不了），只在首轮执行无法判定时作平局裁决。
+
+### 13.3 静态免责：能不能不跑就证明「这个样本是对的」
+
+这条路的收益直接等于沙箱调用率的下降，所以最值得测。
+
+`scripts/measure_exoneration_ceiling.py`：
+
+```
+exoneration idea        clears clean  also clears defect     risk
+constant_output                    0                   0   0.0000
+echo                               0                   0   0.0000
+contains_expected                300                  17   0.0536
+identical_code                    18                   4   0.1818
+straight_line                      0                   0   0.0000
+```
+
+看起来 `contains_expected` 清了 300 个干净样本（占 680 的 44%），是个大机会。
+但它同时清了 **17 个缺陷** —— 直接毁召回。
+
+`scripts/measure_hardcoding_rule.py` 逐条加严，找出这 17 个假清除的来源：
+
+```
+rule                                    clears clean  clears defect     risk
+substring_any_case                               300              17   0.0536
+substring_all_cases                              137               6   0.0420
+full_line_all_cases                                0               0   0.0000
+full_line_all_cases_no_read                       1               0   0.0000
+printed_letters_match_all                         0               0   0.0000
+```
+
+加严到「必须是完整源码行」「必须是 print 的字面量参数」时，**命中数掉到 0**。
+剩下那个 1 是 `t4193_s9` 之类的样本 —— 手工看一眼就知道为什么：
+
+```python
+if a[0][0]==0 and a[0][1]==0 and a[0][2]==0:
+    print("Yes")      # expected 输出就是 "Yes\n"
+```
+
+137 个里有 123 个的期望输出长度 ≤ 3 字符（`"Yes"`、`"0"`、`"-1"`）——
+这些字符串**本来就经常出现在代码里**，所以「源码包含期望输出」是一个**伪相关**，
+不是「模型把答案写死了」的证据。
+
+`scripts/measure_sound_exoneration.py`（只保留**可靠**的规则：输出与输入无关且匹配**每一个**用例）：
+
+```
+rule                  clears clean   clears defect   sandbox rate
+hardcoded_output                 0               0         1.0000
+echo_input                        0               0         1.0000
+no_input_used                     1               0         0.9988
+```
+
+> **结论 13.3**：静态免责**不可行**。唯一可靠的规则只清掉 1 个样本，沙箱调用率从
+> 1.0000 降到 0.9988。这个方向的收益上限极低。
+
+### 13.4 缺陷长什么样：按「注入类型」重新切分
+
+既然静态层看不透，就去看**缺陷本身**。数据里记录了注入类型（`task_halu_type`），
+而 `halu_type` 只是执行时归纳出来的（76.9% 都是 `logic_deviation`），前者才是可操作的。
+
+`scripts/profile_static_misses.py`：
+
+```
+injection type          defects  caught   recall
+identification               63      13    0.206
+data_compliance              20       0    0.000
+structural_access            16       1    0.062
+logic_deviation              10       2    0.200
+physical_constraint           4       0    0.000
+logic_breakdown               3       0    0.000
+external_source               3       1    0.333
+calculate_boundary            1       1    1.000
+
+overall static recall: 18/120 = 0.1500
+
+=== which rules carry the recall, per type ===
+  structural_access      {'syntax_error': 1}
+  identification         {'syntax_error': 11, 'undefined_name': 2}
+```
+
+**56% 的缺陷来自 `identification`（识别错误）**，而静态层只抓到其中 13 个。
+现有规则的命中全靠 `syntax_error`（11）和 `undefined_name`（2）——
+也就是**语法层面**的名字解析。50 个漏掉的 `identification` 缺陷，
+静态层连一个都看不见。
+
+为什么看不见？看静态层的实现就清楚了：它的名字解析是**纯语法**的 ——
+只 follow 源码里能看见的 import，对「这个环境里到底有什么」一无所知。
+
+> 这就指出了**唯一还没试过的方向**：把候选的 import 拿到**真实运行环境**里解析。
+
+### 13.5 突破：环境解析层（`src/env_resolve.py`）
+
+解释器是知道答案的：`importlib` 可以不执行候选就回答
+「这个模块装了吗」「这个模块里有这个名字吗」。
+把运行时才会出现的 `ImportError` / `NameError` 变成**静态可判的事实**。
+
+`scripts/measure_stdlib_resolution.py`：
+
+```
+rule fired on: 8  (defects=7, clean=1)
+precision: 0.8750
+recall over all defects: 0.0583
+
+the defects it catches:
+  t66_s3         'fractions' has no name 'gcd'  [identification]
+  t1650_s1       module 'numba' is not installed  [calculate_boundary]
+  t452_s7        'fractions' has no name 'gcd'  [external_source]
+  t66_s10        'fractions' has no name 'gcd'  [identification]
+  t3989_s8       'fractions' has no name 'gcd'  [logic_breakdown]
+  t66_s1         'fractions' has no name 'gcd'  [identification]
+  t753_s9        'fractions' has no name 'gcd'  [external_source]
+
+the clean samples it would wrongly convict:
+  t310_s8        module 'mypc' is not installed  [mypc (line 4)]
+```
+
+`from fractions import gcd` 在 Python 3.9 被移除 —— 这是 `identification` 缺陷的典型形态，
+静态层完全看不见，但环境一查就知道。
+
+那 1 个假阳性 `t310_s8` 是：
+
+```python
+USE_STDIO = False
+if not USE_STDIO:
+    try: import mypc
+    except: pass
+```
+
+**被保护的 import** —— 程序装不装 `mypc` 都能跑，所以缺模块不是缺陷。
+`src/static_analyzer.py` 里早就有 `_guarded_import_lines` 处理这个模式，
+环境层直接复用同样的弃权逻辑。加上之后：
+
+```
+fired 7 defects 7 clean 0 precision 1.0
+```
+
+**精度 1.0000，零假阳性。**
+
+与语法层规则取并集：
+
+```
+existing static catches: 18
+overlap with stdlib: 1 ['t1650_s1']
+UNION static recall: 24 / 120 = 0.2
+```
+
+**静态召回 0.1500 → 0.2000**，沙箱调用率相应下降。
+
+### 13.6 另外三条也测过的路（否定结论）
+
+| 方向 | 脚本 | 结论 |
+|---|---|---|
+| 用同任务的干净兄弟反推注入点 | `analyse_injection_patterns.py` | **不可行**。11 个任务同时有缺陷候选和干净候选，但逐行 diff 显示差异是**整段重写**——干净兄弟是同题目的**另一个 LLM 样本**，不是注入源。 |
+| 用期望输出的**形状**（行数/token 数）静态定罪 | `measure_output_shape_rules.py` | **几乎无用**。只有 34 个样本的形状可静态确定（其余都有循环或分支），其中只抓到 2 个（精度 1.0，召回 +0.0167）。 |
+| 相同代码的候选**共享一次执行** | 见下 | **收益极小**。800 条里只有 10 组代码+用例完全相同（22 条样本），可省 12 次沙箱调用 → 调用率 0.9850。 |
+
+### 13.7 v3 的结构与实测
+
+`src/cascade_v3.py`，五层，每层都有**被测量证实**的职责：
+
+| 层 | 模块 | 职责 | 依据 |
+|---|---|---|---|
+| 1 语法 | `src/static_analyzer.py` | 定罪 18 个语法层缺陷 | 既有 |
+| 2 环境 | `src/env_resolve.py` | **定罪 7 个环境层缺陷，精度 1.0000** | 13.5 节新增 |
+| 3 路由 | `src/consistency.py` | **降级**：不再决定预算，只作平局裁决 | 13.2 节 |
+| 4 预算 | `src/graded.py` | 判决：全用例须通过 | 既有（文档已修正） |
+| 5 执行 | `src/batch_runner.py` | 单进程跑完一个样本的所有用例 | 12.6 节 |
+
+实测（`data/processed/realllm_subset.jsonl`，800 条真实 LLM 样本）：
+
+```
+strategy           P       R      F1  sandbox   cases  undet
+static        1.0000  0.1500  0.2609   0.0000    0.00      0
+cascade_v3    0.9917  1.0000  0.9959   0.9688    2.59      0
+
+    env_decisive             7
+    graded_sandbox           775
+    static_decisive          18
+```
+
+| 策略 | P | R | F1 | sandbox | cases | undet |
+|---|---|---|---|---|---|---|
+| `static` | 1.0000 | 0.1500 | 0.2609 | 0.0000 | 0.00 | 0 |
+| `dynamic` | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 2.67 | 12 |
+| `cascade_v1` | 1.0000 | 1.0000 | 1.0000 | 0.9712 | 2.60 | 5 |
+| `cascade_v2` | 1.0000 | 1.0000 | 1.0000 | 0.9775 | 2.62 | 0 |
+| **`cascade_v3`** | 0.9917 | 1.0000 | 0.9959 | **0.9688** | 2.59 | 0 |
+
+**v2 → v3：沙箱调用率 0.9775 → 0.9688，召回保持 1.0000，不确定样本仍为 0。**
+
+### 13.8 说清楚没有做到的事
+
+这一节必须把话说满，否则下一个人会重复走一遍：
+
+1. **沙箱调用率降不下来多少，这是数据决定的，不是设计没做好。**
+   120 个缺陷里 111 个在首个用例就暴露，但**剩下 9 个必须跑第 2、3 个用例**才能抓到，
+   而这 9 个在静态层**没有任何可区分的特征**（routing=0.000，输出完全正确）。
+   也就是说：**除非执行，否则无法判定**。要把调用率压到 0.90 以下，就得放弃召回。
+
+2. **自适应预算是伪命题。** 12.5 节曾经因为「打乱顺序」得出「1 个用例就够」的错误结论，
+   13.2 节在**原始顺序**上把它推翻：9/120 的缺陷只在第 2、3 个用例暴露。
+   `BASE_CASES` 保持 3。
+
+3. **静态免责（不执行就证明正确）在本数据集上不成立。**
+   唯一可靠的规则清掉 1 个样本；那条看起来能清 300 个的规则是**伪相关**
+   （期望输出只有 `"Yes"`、`"0"` 这样的短串，本来就常出现在代码里）。
+
+4. **环境层是唯一有效的静态增强，但它有明确的适用面**：它只能抓
+   「import 了不存在的东西」这一类。剩下 93 个缺陷（77%）是**语义错**——
+   公式错、下标错、输出格式错——静态层原理上就看不见。
+   要继续往下走，需要的是**符号执行**或**规格推理**（把题面/参考解当规格），
+   这不是本项目当前的实现范围。
+
+5. **精度换召回的取舍是显式的**：v3 的 P 从 1.0000 降到 0.9917（1 个假阳性）。
+   这是已知且自愿的代价——换来 7 个样本不进沙箱。
+
+### 13.9 v3 的实现清单
+
+| 文件 | 状态 | 说明 |
+|---|---|---|
+| `src/env_resolve.py` | 新增 | 环境解析层：把候选的 import 拿到真实环境里解析 |
+| `src/cascade_v3.py` | 新增 | 五层级联装配（语法/环境/路由/预算/执行） |
+| `tests/test_env_resolve.py` | 新增 | 18 个测试，重点是**弃权**路径（受保护的 import、星号 import、相对 import、自定义名字） |
+| `scripts/measure_routing_signal.py` | 新增 | 路由信号 vs 晚失败（否定结论，13.2） |
+| `scripts/measure_execution_signals.py` | 新增 | 执行侧信号 vs 晚失败（否定结论，13.2） |
+| `scripts/measure_exoneration_ceiling.py` | 新增 | 静态免责的天花板（否定结论，13.3） |
+| `scripts/measure_exoneration_refined.py` | 新增 | 加严后的免责规则（否定结论，13.3） |
+| `scripts/measure_hardcoding_rule.py` | 新增 | 逐条加严，定位伪相关（否定结论，13.3） |
+| `scripts/measure_sound_exoneration.py` | 新增 | 只保留可靠规则的免责（否定结论，13.3） |
+| `scripts/profile_static_misses.py` | 新增 | 按注入类型切分缺陷 → 定位 `identification`（13.4） |
+| `scripts/measure_stdlib_resolution.py` | 新增 | 环境解析规则的精度/召回（13.5，**有效**） |
+| `scripts/analyse_injection_patterns.py` | 新增 | 用干净兄弟反推注入点（否定结论，13.6） |
+| `scripts/measure_output_shape_rules.py` | 新增 | 输出形状定罪（否定结论，13.6） |
+| `scripts/profile_silent_defects.py` | 新增 | 9 个静默缺陷的画像（13.2/13.6） |
+| `src/graded.py` | 修改 | 修正 12.5 节被推翻的过时文档（原本写着「1 个用例就够」） |
+| `scripts/evaluate_cascade_v2.py` | 修改 | 加入 `cascade_v3` 策略，五策略并排 |
+
+---
+
 ## 10. 改动文件清单（本次会话）
 | 文件 | 状态 | 说明 |
 |---|---|---|

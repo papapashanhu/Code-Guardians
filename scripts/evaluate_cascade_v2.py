@@ -69,6 +69,21 @@ def _judge(strategy: str, sample: Sample, timeout_s: float, suspicious: float):
             "category": None,
         }
 
+    if strategy == "cascade_v3":
+        from src.cascade_v3 import run_cascade_v3
+
+        result = run_cascade_v3(
+            sample, timeout_s=timeout_s, suspicious_threshold=suspicious
+        )
+        return {
+            "predicted": result.predicted,
+            "used_sandbox": result.used_sandbox,
+            "cases_run": result.cases_run,
+            "decision": result.decision,
+            "inconclusive": result.inconclusive,
+            "category": result.category,
+        }
+
     result = run_reworked_cascade(
         sample, timeout_s=timeout_s, suspicious_threshold=suspicious
     )
@@ -173,7 +188,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--strategies",
-        default="static,dynamic,cascade,cascade_v2",
+        default="static,dynamic,cascade,cascade_v2,cascade_v3",
     )
     args = parser.parse_args()
 
