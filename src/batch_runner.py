@@ -102,6 +102,7 @@ def _build_child_script(
     rewrite: bool,
     case_timeout: float = 5.0,
     tmpdir: str = "",
+    stop_after_failures: int = 0,
 ) -> str:
     """Build the script that runs every case in this process.
 
@@ -146,6 +147,7 @@ _STATUS_HARNESS_ERROR = {STATUS_HARNESS_ERROR!r}
 _CODE = {code!r}
 _REWRITTEN = {rewritten!r}
 _CASES = {payload!r}
+_COMPILED = compile(_REWRITTEN if _REWRITTEN is not None else _CODE, "<sample>", "exec")
 _RESULT_PATH = {result_path!r}
 _SAMPLE_PATH = {str(Path(result_path).with_name("sample.py"))!r}
 _CASE_TIMEOUT = {case_timeout!r}
@@ -296,10 +298,10 @@ def _run_case(index):
             try:
                 namespace = _namespace()
                 if _REWRITTEN is not None:
-                    exec(compile(_REWRITTEN, "<sample>", "exec"), namespace, namespace)
+                    exec(_COMPILED, namespace, namespace)
                     namespace["code"]()
                 else:
-                    exec(compile(_CODE, "<sample>", "exec"), namespace, namespace)
+                    exec(_COMPILED, namespace, namespace)
             finally:
                 _flush_exit_handlers(out_handle)
                 sys.stdout.flush()
@@ -350,8 +352,14 @@ def _run_case(index):
     }}
 
 
+_failures = 0
 for _index in range(len(_CASES)):
-    _emit(_run_case(_index))
+    _record = _run_case(_index)
+    _emit(_record)
+    if _record["status"] in (_STATUS_WRONG_OUTPUT, _STATUS_EXCEPTION):
+        _failures += 1
+    if {stop_after_failures!r} > 0 and _failures >= {stop_after_failures!r}:
+        break
 '''
 
 
@@ -428,12 +436,15 @@ def run_cases_batched(
     cases: list,
     timeout_s: float = 2.0,
     generous_factor: float = 4.0,
+    stop_after_failures: int = 0,
 ) -> list[dict]:
     """Run every case of a sample in one process.
 
     Returns one record per case, in order.  A case that the batched
     run could not finish is judged by the per-process path instead, so
-    the returned list always has one entry per case.
+    the returned list has one entry per case unless ``stop_after_failures``
+    confirmed failures have been observed.  A positive threshold enables
+    intentional early termination; zero preserves full diagnostic execution.
 
     ``timeout_s`` is the *nominal* budget, the same one the per-process
     path uses.  The batch gives each case a generous multiple of it,
@@ -457,6 +468,7 @@ def run_cases_batched(
         _needs_rewrite(sample.code),
         case_timeout=case_timeout,
         tmpdir=tmpdir,
+        stop_after_failures=stop_after_failures,
     )
 
     # The batch runs several cases in one process, so it gets a budget
@@ -487,10 +499,15 @@ def run_cases_batched(
     STATS["cases_in"] += len(cases)
     STATS["records_out"] += len(records)
 
-    if len(records) == len(cases):
+    stopped = stop_after_failures > 0 and sum(
+        r.get("status") in (STATUS_WRONG_OUTPUT, STATUS_EXCEPTION)
+        and not r.get("inconclusive", False)
+        for r in records
+    ) >= stop_after_failures
+    if len(records) == len(cases) or stopped:
         for index, record in enumerate(records):
             record["index"] = index
-            record["elapsed_ms"] = elapsed / max(1, len(cases))
+            record["elapsed_ms"] = elapsed / max(1, len(records))
         return records
 
     # The batch did not finish every case.  Re-run the missing ones
@@ -499,17 +516,23 @@ def run_cases_batched(
     out: list[dict] = []
     for index, record in enumerate(records):
         record["index"] = index
-        record["elapsed_ms"] = elapsed / max(1, len(cases))
+        record["elapsed_ms"] = elapsed / max(1, len(records))
         out.append(record)
 
     for index in range(len(out), len(cases)):
+        if stop_after_failures > 0 and sum(
+            r.get("status") in (STATUS_WRONG_OUTPUT, STATUS_EXCEPTION)
+            and not r.get("inconclusive", False)
+            for r in out
+        ) >= stop_after_failures:
+            break
         stdin, expected = cases[index]
         fallback = _fallback_case(sample, stdin, expected, timeout_s)
         fallback["index"] = index
         fallback["elapsed_ms"] = fallback.get("elapsed_ms", 0.0)
         out.append(fallback)
 
-    STATS["fallbacks"] += len(cases) - len(records)
+    STATS["fallbacks"] += len(out) - len(records)
 
     return out
 

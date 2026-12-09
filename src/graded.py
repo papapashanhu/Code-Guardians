@@ -56,13 +56,13 @@ from typing import Optional
 
 from src.schema import DynamicResult, Sample
 
-#: The budget for a candidate the routing tiers found nothing wrong with.
-#: One, because the measurement says one is enough.
+#: The default budget.  All cases available in the benchmark sample
+#: are run unless a confirmed failure makes conviction inevitable.
 BASE_CASES = 3
 
-#: The budget for a candidate the routing tier found something wrong
-#: with.  More cases, because the routing signal is then the only
-#: evidence that something is off when the first case passes.
+#: The budget for a candidate with a routing signal, capped by the
+#: cases available on that sample.  This larger budget also determines
+#: the conservative early-stop threshold for graded conviction.
 SUSPICIOUS_CASES = 6
 
 #: The extra budget for a candidate whose first case was inconclusive:
@@ -253,7 +253,15 @@ def _run_batched(
     try:
         from src.batch_runner import records_to_results, run_cases_batched
 
-        records = run_cases_batched(sample, cases, timeout_s=timeout_s)
+        # Stop only once failures guarantee conviction even if every
+        # remaining budgeted case passes.  Never execute beyond the budget.
+        import math
+
+        required = min(CONVICT_ABSOLUTE, max(1, math.ceil(CONVICT_RATE * budget)))
+        records = run_cases_batched(
+            sample, cases[:budget], timeout_s=timeout_s,
+            stop_after_failures=required,
+        )
     except Exception:
         # The batch is an optimisation, not a requirement: if it
         # cannot run, the per-process path still works.

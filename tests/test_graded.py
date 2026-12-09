@@ -172,6 +172,37 @@ def test_the_probe_carries_only_one_case():
     assert seen[0].stdin == "a"
 
 
+def test_batched_budget_excludes_unrequested_cases(monkeypatch):
+    import src.batch_runner as batch
+
+    seen = {}
+
+    def fake(sample, cases, **kwargs):
+        seen.update(cases=cases, **kwargs)
+        return [{"status": "ok"} for _ in cases]
+
+    monkeypatch.setattr(batch, "run_cases_batched", fake)
+    verdict = run_graded(_sample([("a", "b")] * 8), BudgetPlan(3))
+    assert len(seen["cases"]) == 3
+    assert seen["stop_after_failures"] == 1
+    assert verdict.cases_run == 3
+
+
+def test_six_case_budget_requires_two_failures_before_stopping(monkeypatch):
+    import src.batch_runner as batch
+
+    def fake(sample, cases, **kwargs):
+        assert len(cases) == 6
+        assert kwargs["stop_after_failures"] == 2
+        return [{"status": "wrong_output"}] + [{"status": "ok"}] * 5
+
+    monkeypatch.setattr(batch, "run_cases_batched", fake)
+    verdict = run_graded(_sample([("a", "b")] * 6), BudgetPlan(6))
+    assert not verdict.predicted
+    assert verdict.inconclusive
+    assert verdict.cases_run == 6
+
+
 def test_a_sample_without_cases_falls_back_to_one_shot():
     runner = _Runner([_result("wrong_output", predicted=True)])
     verdict = run_graded(_sample(None), BudgetPlan(1), run_one=runner, batched=False)

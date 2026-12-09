@@ -46,6 +46,23 @@ def test_a_correct_sample_passes_every_case():
     assert all(r["status"] == STATUS_OK for r in records)
 
 
+def test_early_stop_skips_remaining_cases_without_fallback():
+    sample = _sample("print(input())", [("1\n", "999\n"), ("2\n", "2\n")])
+    records = run_cases_batched(
+        sample, sample.meta["all_cases"], timeout_s=5.0, stop_after_failures=1
+    )
+    assert len(records) == 1
+    assert records[0]["status"] == STATUS_WRONG_OUTPUT
+
+
+def test_early_stop_preserves_a_late_failure():
+    sample = _sample("print(input())", [("1\n", "1\n"), ("2\n", "999\n")])
+    records = run_cases_batched(
+        sample, sample.meta["all_cases"], timeout_s=5.0, stop_after_failures=1
+    )
+    assert [r["status"] for r in records] == [STATUS_OK, STATUS_WRONG_OUTPUT]
+
+
 def test_a_wrong_answer_is_reported_as_wrong_output():
     sample = _sample("print(input())", [("1\n", "999\n")])
     records = run_cases_batched(sample, sample.meta["all_cases"], timeout_s=5.0)
