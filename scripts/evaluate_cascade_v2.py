@@ -79,6 +79,7 @@ def _judge(strategy: str, sample: Sample, timeout_s: float, suspicious: float):
             "predicted": result.predicted,
             "used_sandbox": result.used_sandbox,
             "cases_run": result.cases_run,
+            "cases_planned": result.cases_planned,
             "decision": result.decision,
             "inconclusive": result.inconclusive,
             "category": result.category,
@@ -119,6 +120,7 @@ def evaluate(
     y_pred: list[bool] = []
     sandbox_used = 0
     cases_total = 0
+    cases_planned_total = 0
     inconclusive = 0
     decisions: collections.Counter = collections.Counter()
     per_type: dict[str, dict[str, int]] = collections.defaultdict(
@@ -131,6 +133,7 @@ def evaluate(
         if out["used_sandbox"]:
             sandbox_used += 1
         cases_total += out["cases_run"]
+        cases_planned_total += out.get("cases_planned", out["cases_run"])
         if out["inconclusive"]:
             inconclusive += 1
         decisions[out["decision"]] += 1
@@ -155,6 +158,7 @@ def evaluate(
         "accuracy": round(scores["accuracy"], 4),
         "sandbox_rate": round(sandbox_used / max(1, len(samples)), 4),
         "mean_cases": round(cases_total / max(1, len(samples)), 2),
+        "mean_cases_planned": round(cases_planned_total / max(1, len(samples)), 2),
         "total_cases": cases_total,
         "inconclusive": inconclusive,
     }
@@ -224,6 +228,7 @@ def main() -> None:
             f"  P={summary['precision']:.4f} R={summary['recall']:.4f} "
             f"F1={summary['f1']:.4f} sandbox={summary['sandbox_rate']:.4f} "
             f"mean_cases={summary['mean_cases']:.2f} "
+            f"planned={summary['mean_cases_planned']:.2f} "
             f"inconclusive={summary['inconclusive']}"
         )
         for decision, count in sorted(result["decisions"].items()):

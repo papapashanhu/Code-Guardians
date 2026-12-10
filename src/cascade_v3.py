@@ -21,16 +21,16 @@ and each tier is given a job that has been shown to work.
 The tiers
 ---------
 
-1. **Syntax analysis** (:mod:`src.static_analyzer`) -- unchanged.  It
-   convicts the defects that are visible to name resolution and
-   control-flow rules.
-
-2. **Syntax gate** (:mod:`src.syntax_gate`) -- *new*.  A candidate
+1. **Syntax gate** (:mod:`src.syntax_gate`) -- *new*.  A candidate
    that does not parse cannot be correct for any input, so a failed
-   parse is a complete proof of incorrectness.  The analyzer already
-   convicts it inside its own syntax rule, but the conviction was not
-   attributable; this tier isolates it, so the evaluation can report
-   how many samples are convicted for this reason alone.
+   parse is a complete proof of incorrectness.  It runs *first*: the
+   analyzer parses too and returns on failure, so a gate placed after
+   it could never fire.
+
+2. **Syntax analysis** (:mod:`src.static_analyzer`) -- unchanged.  It
+   convicts the defects that are visible to name resolution and
+   control-flow rules.  Its own ``syntax_error`` rule is kept as a
+   safety net for callers that use the analyzer alone.
 
 3. **Environment** (:mod:`src.env_resolve`).  The candidate's imports
    are resolved against the **installed** environment, so an import of
@@ -70,7 +70,6 @@ from src.graded import plan_budget, run_graded
 from src.schema import Sample
 from src.static_analyzer import analyze_code
 from src.syntax_gate import analyze_syntax
-from src.syntax_gate import analyze_syntax
 
 #: A decisive score at or above this convicts the sample without a sandbox.
 DECISIVE_THRESHOLD = 0.80
@@ -91,6 +90,7 @@ class CascadeV3Result:
     env_score: float = 0.0
     consistency_score: float = 0.0
     cases_run: int = 0
+    cases_planned: int = 0
     error_rate: float = 0.0
     inconclusive: bool = False
     detail: str = ""
@@ -108,7 +108,26 @@ def run_cascade_v3(
     """Run the tiers on one sample."""
     started = time.perf_counter()
 
-    # Tier 1: syntax-level static analysis.  Decisive findings convict.
+    # Tier 1: the syntax gate.  A candidate that does not parse cannot
+    # be correct for any input, so this is a complete proof.  It runs
+    # before the analyzer on purpose: the analyzer parses too and
+    # returns on failure, which would make this tier unreachable and
+    # the conviction unattributable.
+    syntax = analyze_syntax(sample.code)
+    if syntax.decisive:
+        return CascadeV3Result(
+            predicted=True,
+            used_sandbox=False,
+            decision="syntax_decisive",
+            elapsed_ms=(time.perf_counter() - started) * 1000,
+            rules=",".join(syntax.rules),
+            detail=syntax.message,
+            category="syntax",
+        )
+
+    # Tier 2: syntax-level static analysis.  Decisive findings convict.
+    # Its own ``syntax_error`` rule stays as a safety net for callers
+    # that use the analyzer alone.
     static = analyze_code(sample.code)
     if static.decisive_score >= decisive_threshold:
         rules = ",".join(
@@ -124,25 +143,10 @@ def run_cascade_v3(
             detail="静态分析定罪",
         )
 
-    # Tier 2: the syntax gate.  A candidate that does not parse cannot
-    # be correct for any input, so this is a complete proof.  It is
-    # kept separate from the analyzer so the conviction is attributable.
-    syntax = analyze_syntax(sample.code)
-    if syntax.decisive:
-        return CascadeV3Result(
-            predicted=True,
-            used_sandbox=False,
-            decision="syntax_decisive",
-            elapsed_ms=(time.perf_counter() - started) * 1000,
-            static_score=static.score,
-            rules=",".join(syntax.rules),
-            detail=syntax.message,
-            category="syntax",
-        )
-
     # Tier 3: environment resolution.  A candidate that imports
     # something the environment cannot provide is wrong, and this is
-    # decidable without running it.
+    # decidable without running it.  (Numbered after the analyzer;
+    # see the comment at the top of this function.)
     env = analyze_environment(sample.code)
     if env.decisive:
         return CascadeV3Result(
@@ -178,6 +182,7 @@ def run_cascade_v3(
         env_score=max((f.score for f in env.findings), default=0.0),
         consistency_score=consistency.routing_score,
         cases_run=verdict.cases_run,
+        cases_planned=plan.cases,
         error_rate=verdict.error_rate,
         inconclusive=verdict.inconclusive,
         detail=verdict.detail,
