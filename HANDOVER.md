@@ -2387,6 +2387,50 @@ cascade_v3    1.0000  1.0000  1.0000   0.9700    2.41      0
 | `experiments/test_frontier_explanation.py` | **新增** | 因果检验：数据集内部切分（5.11c） |
 | `scripts/check_budget_frontier.py` | **新增** | 回归：replay 必须和真实级联逐项一致 |
 | `scripts/update_handover.py` | **新增** | 本文档的更新脚本（保证每节只写一次） |
+
+### 本会话新增（级联 v3 / v3.1）
+
+| 文件 | 状态 | 说明 |
+|---|---|---|
+| `src/batch_runner.py` | **新增** | 一个样本的全部用例放进一个进程跑；早停；每批只编译一次 |
+| `src/graded.py` | 修改 | 分级预算 + 全用例判决；早停阈值；文档修正 |
+| `src/env_resolve.py` | **新增** | 环境解析层（13.5） |
+| `src/syntax_gate.py` | **新增** | 语法门：解析失败即定罪（13.10） |
+| `src/cascade_v3.py` | **新增/修改** | 多层装配；语法门排在分析器之前 |
+| `tests/test_batch_runner.py` | **新增** | 批处理：fd 重定向、早停、迟发失败 |
+| `tests/test_graded.py` | **新增/修改** | 预算、定罪阈值、不确定状态、早停 |
+| `tests/test_env_resolve.py` | **新增** | 环境层，重点是弃权路径 |
+| `tests/test_syntax_gate.py` | **新增** | 语法门的范围 |
+| `tests/test_cascade_v3.py` | **新增** | 层级优先级 |
+| `scripts/compare_case_lists.py` | **新增** | 样本用例 vs 任务用例（前��/相同） |
+| `scripts/measure_failure_depth_all_defects.py` | 修改 | 逐样本预算前沿，JSON 输出 |
+| `scripts/profile_batch_cost.py` | 修改 | 批处理成本剖析 |
+| `scripts/measure_budget_frontier_v3.py` | **新增** | v3 在 0/1/2/3 用例预算下的表现 |
+| `scripts/relabel_with_full_task_cases.py` | **新增** | 用任务全量用例复核标签 |
+| `scripts/evaluate_cascade_v2.py` | 修改 | 五策略并排；`--out` JSON；`planned` 列 |
+| `HANDOVER.md` | 修改 | 13.1–13.11 |
+
+### 本会话新增（级联 v3 / v3.1）
+
+| 文件 | 状态 | 说明 |
+|---|---|---|
+| `src/batch_runner.py` | **新增** | 一个样本的全部用例放进一个进程跑；早停；每批只编译一次 |
+| `src/graded.py` | 修改 | 分级预算 + 全用例判决；早停阈值；文档修正 |
+| `src/env_resolve.py` | **新增** | 环境解析层（13.5） |
+| `src/syntax_gate.py` | **新增** | 语法门：解析失败即定罪（13.10） |
+| `src/cascade_v3.py` | **新增/修改** | 多层装配；语法门排在分析器之前 |
+| `tests/test_batch_runner.py` | **新增** | 批处理：fd 重定向、早停、迟发失败 |
+| `tests/test_graded.py` | **新增/修改** | 预算、定罪阈值、不确定状态、早停 |
+| `tests/test_env_resolve.py` | **新增** | 环境层，重点是弃权路径 |
+| `tests/test_syntax_gate.py` | **新增** | 语法门的范围 |
+| `tests/test_cascade_v3.py` | **新增** | 层级优先级 |
+| `scripts/compare_case_lists.py` | **新增** | 样本用例 vs 任务用例（前��/相同） |
+| `scripts/measure_failure_depth_all_defects.py` | 修改 | 逐样本预算前沿，JSON 输出 |
+| `scripts/profile_batch_cost.py` | 修改 | 批处理成本剖析 |
+| `scripts/measure_budget_frontier_v3.py` | **新增** | v3 在 0/1/2/3 用例预算下的表现 |
+| `scripts/relabel_with_full_task_cases.py` | **新增** | 用任务全量用例复核标签 |
+| `scripts/evaluate_cascade_v2.py` | 修改 | 五策略并排；`--out` JSON；`planned` 列 |
+| `HANDOVER.md` | 修改 | 13.1–13.11 |
 | `tests/test_budget_frontier.py` | **新增** | 回归测试：预算前沿的三个性质（3 条） |
 | `tests/test_frontier_explanation.py` | **新增** | 回归测试：因果检验的预测（4 条） |
 | `tests/test_dataset_meta.py` | **新增** | 体检：已打标数据集必须带 `wrap_stdio` 提示（2 条） |
