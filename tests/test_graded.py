@@ -199,8 +199,42 @@ def test_six_case_budget_requires_two_failures_before_stopping(monkeypatch):
     monkeypatch.setattr(batch, "run_cases_batched", fake)
     verdict = run_graded(_sample([("a", "b")] * 6), BudgetPlan(6))
     assert not verdict.predicted
+    # A single failure in six is below both conviction rules, so the
+    # verdict is "undetermined" (reported via ``inconclusive``) rather
+    # than a pass: the caller can tell it from a clean sample.
     assert verdict.inconclusive
+    assert verdict.status == "undetermined"
     assert verdict.cases_run == 6
+
+
+def test_a_single_failure_at_three_cases_convicts():
+    """The rate rule: one failure in three is 0.33, above CONVICT_RATE,
+    so it convicts even though it is below the absolute rule."""
+    runner = _Runner([_result("ok"), _result("wrong_output", predicted=True), _result("ok")])
+    verdict = run_graded(
+        _sample([("a", "b"), ("c", "d"), ("e", "f")]),
+        BudgetPlan(3),
+        run_one=runner,
+        batched=False,
+    )
+    assert verdict.predicted is True
+
+
+def test_a_single_failure_in_six_is_undetermined():
+    """One failure in six is a 0.17 rate: below the rate rule and below
+    the absolute rule, so the evidence does not justify a conviction."""
+    runner = _Runner(
+        [_result("wrong_output", predicted=True)] + [_result("ok")] * 5
+    )
+    verdict = run_graded(
+        _sample([("a", "b")] * 6),
+        BudgetPlan(6),
+        run_one=runner,
+        batched=False,
+    )
+    assert verdict.predicted is False
+    assert verdict.status == "undetermined"
+    assert verdict.cases_failed == 1
 
 
 def test_a_sample_without_cases_falls_back_to_one_shot():

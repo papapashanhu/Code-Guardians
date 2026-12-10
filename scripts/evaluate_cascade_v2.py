@@ -194,6 +194,12 @@ def main() -> None:
         "--strategies",
         default="static,dynamic,cascade,cascade_v2,cascade_v3",
     )
+    parser.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="Write the full per-strategy results (summary, decisions, per type) as JSON.",
+    )
     args = parser.parse_args()
 
     samples = load_jsonl(args.dataset)
@@ -249,6 +255,24 @@ def main() -> None:
             f"{s['inconclusive']:6d}"
         )
     print("=" * 78)
+
+    if args.out:
+        payload = [
+            {
+                "strategy": r["summary"]["strategy"],
+                "summary": r["summary"],
+                "decisions": r["decisions"],
+                "per_type": {
+                    k: v for k, v in sorted(r["per_type"].items())
+                },
+            }
+            for r in results
+        ]
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(
+            json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+        print(f"wrote {args.out}")
 
 
 if __name__ == "__main__":
