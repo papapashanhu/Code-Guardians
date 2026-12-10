@@ -18,36 +18,44 @@ like pure dynamic execution.
 So the v3 cascade is built around what the measurements *do* support,
 and each tier is given a job that has been shown to work.
 
-The five tiers
---------------
+The tiers
+---------
 
-1. **Syntax** (:mod:`src.static_analyzer`) -- unchanged.  It convicts
-   the 18 defects that are visible in the syntax.
+1. **Syntax analysis** (:mod:`src.static_analyzer`) -- unchanged.  It
+   convicts the defects that are visible to name resolution and
+   control-flow rules.
 
-2. **Environment** (:mod:`src.env_resolve`) -- *new*.  The candidate's
-   imports are resolved against the **installed** environment, so an
-   import of a module that does not exist, or a name that a module
-   does not have, is convicted without executing anything.  This is
-   the first static rule that convicts defects the syntax rules cannot
-   see: 7 more defects, at a precision of 1.000, lifting the union
-   static recall from 0.1500 to 0.2000.
+2. **Syntax gate** (:mod:`src.syntax_gate`) -- *new*.  A candidate
+   that does not parse cannot be correct for any input, so a failed
+   parse is a complete proof of incorrectness.  The analyzer already
+   convicts it inside its own syntax rule, but the conviction was not
+   attributable; this tier isolates it, so the evaluation can report
+   how many samples are convicted for this reason alone.
 
-3. **Routing** (:mod:`src.consistency`) -- kept, but **demoted**.  The
+3. **Environment** (:mod:`src.env_resolve`).  The candidate's imports
+   are resolved against the **installed** environment, so an import of
+   a module that does not exist, or a name that a module does not
+   have, is convicted without executing anything: 6 defects in the
+   cascade run (7 when the tier is measured alone, one of which the
+   analyzer had already caught), at a precision of 1.000.
+
+4. **Routing** (:mod:`src.consistency`) -- kept, but **demoted**.  The
    measurement says it cannot decide anything, so it no longer sets
    the budget.  It is retained only as a tie-breaker for the case
    where the first execution was inconclusive.
 
-4. **Graded budget** (:mod:`src.graded`) -- the verdict, unchanged in
-   substance: all cases must pass.
+5. **Graded budget** (:mod:`src.graded`) -- the verdict: all cases
+   must pass, and execution stops once a failure is certain.
 
-5. **Execution** (:mod:`src.batch_runner`) -- one process for all the
+6. **Execution** (:mod:`src.batch_runner`) -- one process for all the
    cases of a sample, which is where the wall-clock saving comes from.
 
 The sandbox rate does not fall much, and that is the honest result
-of the measurements: on this benchmark the defects cannot be found
+of the measurements: on this benchmark most defects cannot be found
 without running the code.  What *can* be improved is the cost of the
-run, and the environment tier does take 25 of 800 samples out of the
-sandbox entirely.
+run, and the static tiers together do take 24 of 800 samples out of
+the sandbox entirely (18 by the analyzer, 6 by the environment tier
+beyond that).
 """
 
 from __future__ import annotations
@@ -61,6 +69,8 @@ from src.env_resolve import analyze_environment
 from src.graded import plan_budget, run_graded
 from src.schema import Sample
 from src.static_analyzer import analyze_code
+from src.syntax_gate import analyze_syntax
+from src.syntax_gate import analyze_syntax
 
 #: A decisive score at or above this convicts the sample without a sandbox.
 DECISIVE_THRESHOLD = 0.80
@@ -95,7 +105,7 @@ def run_cascade_v3(
     suspicious_threshold: float = 0.20,
     run_one=None,
 ) -> CascadeV3Result:
-    """Run the five tiers on one sample."""
+    """Run the tiers on one sample."""
     started = time.perf_counter()
 
     # Tier 1: syntax-level static analysis.  Decisive findings convict.
@@ -114,7 +124,23 @@ def run_cascade_v3(
             detail="静态分析定罪",
         )
 
-    # Tier 2: environment resolution.  A candidate that imports
+    # Tier 2: the syntax gate.  A candidate that does not parse cannot
+    # be correct for any input, so this is a complete proof.  It is
+    # kept separate from the analyzer so the conviction is attributable.
+    syntax = analyze_syntax(sample.code)
+    if syntax.decisive:
+        return CascadeV3Result(
+            predicted=True,
+            used_sandbox=False,
+            decision="syntax_decisive",
+            elapsed_ms=(time.perf_counter() - started) * 1000,
+            static_score=static.score,
+            rules=",".join(syntax.rules),
+            detail=syntax.message,
+            category="syntax",
+        )
+
+    # Tier 3: environment resolution.  A candidate that imports
     # something the environment cannot provide is wrong, and this is
     # decidable without running it.
     env = analyze_environment(sample.code)
@@ -131,7 +157,7 @@ def run_cascade_v3(
             category="identification",
         )
 
-    # Tier 3: the routing tier.  It cannot decide, so it only sets
+    # Tier 4: the routing tier.  It cannot decide, so it only sets
     # the budget when the routing score is at its highest.
     consistency = analyze_consistency(sample.code)
     plan = plan_budget(
@@ -140,7 +166,7 @@ def run_cascade_v3(
         suspicious_threshold=suspicious_threshold,
     )
 
-    # Tiers 4 and 5: graded budget, batched execution.
+    # Tiers 5 and 6: graded budget, batched execution.
     verdict = run_graded(sample, plan, timeout_s=timeout_s, run_one=run_one)
 
     return CascadeV3Result(
