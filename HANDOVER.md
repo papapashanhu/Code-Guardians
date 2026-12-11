@@ -2312,6 +2312,36 @@ budget 10: passes 313, undetermined 2
 
 **结论：0 个正确样本在更大预算下失败。** 也就是说，在这 64 个同时有正确与缺陷候选的任务上，3 个用例的预算没有掩盖任何缺陷；换数据集或加更隐蔽的缺陷并不会自动带来提升，因为缺陷隐藏的深度并不是瓶颈，真正的瓶颈是「96/120 的缺陷必须执行才能发现」。原始 CodeHalu 基准有 8883 条完整用例，可以用同样的方法进一步扩大测试面，但当前证据已经说明：扩大用例面不会提高召回。
 
+#### 静态召回的完整数据集复核（`scripts/measure_static_recall_full.py`）
+
+800 子集上静态合计召回是 0.2000。为确认它不是子集特有的，我在完整的标注集（`realllm_labeled.jsonl`，4458 条，671 个缺陷）上重测了同一套层：
+
+```
+samples: 4458  defects: 671  correct: 3787
+convicted: defects 86  clean 0
+precision: 1.0000
+recall (union): 0.1282
+per layer: {'syntax_gate': 48, 'analyzer': 63, 'environment': 24}
+  syntax_error 48, undefined_name 14, module_not_found 1
+```
+
+**结论**：完整数据集上静态召回更低（0.1282 对子集的 0.2000），但精度仍是 1.0000（0 个干净样本被误判），而且召回仍全部来自语法与名字解析类规则。这支持原来的判断：静态层的上限就在语法/名字层面，96 个缺陷里的绝大多数只有执行才能发现。子集的 0.2000 偏高，引用时应以完整数据集的 0.1282 为准。
+
+#### 静态召回的完整数据集复核（`scripts/measure_static_recall_full.py`）
+
+800 子集上静态合计召回是 0.2000。为确认它不是子集特有的，我在完整的标注集（`realllm_labeled.jsonl`，4458 条，671 个缺陷）上重测了同一套层：
+
+```
+samples: 4458  defects: 671  correct: 3787
+convicted: defects 86  clean 0
+precision: 1.0000
+recall (union): 0.1282
+per layer: {'syntax_gate': 48, 'analyzer': 63, 'environment': 24}
+  syntax_error 48, undefined_name 14, module_not_found 1
+```
+
+**结论**：完整数据集上静态召回更低（0.1282 对子集的 0.2000），但精度仍是 1.0000（0 个干净样本被误判），而且召回仍全部来自语法与名字解析类规则。这支持原来的判断：静态层的上限就在语法/名字层面，96 个缺陷里的绝大多数只有执行才能发现。子集的 0.2000 偏高，引用时应以完整数据集的 0.1282 为准。
+
 `tests/test_syntax_gate.py` 固定语法门的范围（不可解析、空字节、缺模块、错误公式、空代码），`tests/test_cascade_v3.py` 固定层级优先级（解析失败归语法门、语义缺陷归分析器、正确代码进沙箱）。
 
 ### 13.11 说清楚没有做到的事
