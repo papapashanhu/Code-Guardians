@@ -18,7 +18,9 @@ difference produced 5 false accusations out of 24 correct samples.
 from __future__ import annotations
 
 import math
-from typing import Any
+
+if False:  # noqa: F401 - annotations are strings at run time (PEP 563)
+    from typing import Any
 
 REL_TOL = 1e-6
 ABS_TOL = 1e-9
