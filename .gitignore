@@ -28,3 +28,6 @@ third_party/CodeHalu/benchmarks/
 Thumbs.db
 .vscode/
 .idea/
+
+# Microsoft Office lock files
+~$*
